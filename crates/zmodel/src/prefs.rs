@@ -174,15 +174,53 @@ impl BackgroundStrength {
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum ChannelIndicatorStyle {
-    /// Show a colored dot beside the Channel name.
+    /// Show only the Channel name, without its color.
     #[default]
+    Plain,
+    /// Show a colored dot beside the Channel name.
     Dot,
+    /// Show a colored rounded square beside the Channel name.
+    Square,
     /// Omit the dot and tint the Channel name in the Channel's color.
     ColoredName,
+    /// Draw the Channel and its Topics on a card tinted in the Channel's color.
+    Card,
 }
 
 impl ChannelIndicatorStyle {
-    pub const ALL: [Self; 2] = [Self::Dot, Self::ColoredName];
+    pub const ALL: [Self; 5] = [
+        Self::Plain,
+        Self::Dot,
+        Self::Square,
+        Self::ColoredName,
+        Self::Card,
+    ];
+}
+
+/// The shape drawn before one Channel's name in the sidebar.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ChannelMarker {
+    /// Whatever [`ChannelIndicatorStyle`] draws. Never saved.
+    #[default]
+    Default,
+    Dot,
+    Square,
+    Diamond,
+    Hash,
+    /// No shape, whatever the [`ChannelIndicatorStyle`].
+    None,
+}
+
+impl ChannelMarker {
+    pub const ALL: [Self; 6] = [
+        Self::Default,
+        Self::Dot,
+        Self::Square,
+        Self::Diamond,
+        Self::Hash,
+        Self::None,
+    ];
 }
 
 /// Normalizes a `#rrggbb` hex color string to lowercase `#rrggbb`. Returns `None` for any other
@@ -230,6 +268,9 @@ pub struct UserPreferences {
     pub channel_indicator_style: ChannelIndicatorStyle,
     /// Optional local representative emoji per Channel, keyed by `"{account_id}:{channel_id}"`.
     pub channel_emojis: BTreeMap<String, String>,
+    /// Optional local marker shape per Channel, with the keys of [`Self::channel_emojis`]. A
+    /// Channel has a shape or an emoji, not both.
+    pub channel_markers: BTreeMap<String, ChannelMarker>,
     /// Whether the view of a Channel lists each Topic on one line, without its first message.
     pub compact_topics: bool,
     /// The width in points of the Topic name column in the compact Channel view. `None` is the
@@ -317,8 +358,8 @@ impl UserPreferences {
         dir.filter(|s| !s.trim().is_empty())
     }
 
-    /// Composite persistence key for a Channel's local representative emoji.
-    pub fn channel_emoji_key(account_id: &AccountId, channel_id: ChannelId) -> String {
+    /// Composite persistence key for a Channel's local emoji or marker shape.
+    pub fn channel_key(account_id: &AccountId, channel_id: ChannelId) -> String {
         format!("{}:{}", account_id.0, channel_id.0)
     }
 
@@ -333,20 +374,22 @@ impl UserPreferences {
 
     /// Returns the local representative emoji chosen for `channel_id` in `account_id`, if any.
     pub fn channel_emoji(&self, account_id: &AccountId, channel_id: ChannelId) -> Option<&str> {
-        let key = Self::channel_emoji_key(account_id, channel_id);
+        let key = Self::channel_key(account_id, channel_id);
         self.channel_emojis.get(&key).map(String::as_str)
     }
 
-    /// Sets or clears the local representative emoji for `channel_id` in `account_id`.
+    /// Sets or clears the local representative emoji for `channel_id` in `account_id`. An emoji
+    /// takes the place of a marker shape.
     pub fn set_channel_emoji(
         &mut self,
         account_id: &AccountId,
         channel_id: ChannelId,
         emoji: Option<String>,
     ) {
-        let key = Self::channel_emoji_key(account_id, channel_id);
+        let key = Self::channel_key(account_id, channel_id);
         match Self::normalized_channel_emoji(emoji) {
             Some(value) => {
+                self.channel_markers.remove(&key);
                 self.channel_emojis.insert(key, value);
             }
             None => {
@@ -355,13 +398,37 @@ impl UserPreferences {
         }
     }
 
-    /// Removes all saved representative channel emojis belonging to `account_id`.
+    /// Returns the local marker shape chosen for `channel_id` in `account_id`.
+    pub fn channel_marker(&self, account_id: &AccountId, channel_id: ChannelId) -> ChannelMarker {
+        let key = Self::channel_key(account_id, channel_id);
+        self.channel_markers.get(&key).copied().unwrap_or_default()
+    }
+
+    /// Sets the local marker shape for `channel_id` in `account_id`, in place of its emoji.
+    /// [`ChannelMarker::Default`] leaves no entry.
+    pub fn set_channel_marker(
+        &mut self,
+        account_id: &AccountId,
+        channel_id: ChannelId,
+        marker: ChannelMarker,
+    ) {
+        let key = Self::channel_key(account_id, channel_id);
+        self.channel_emojis.remove(&key);
+        if marker == ChannelMarker::Default {
+            self.channel_markers.remove(&key);
+        } else {
+            self.channel_markers.insert(key, marker);
+        }
+    }
+
+    /// Removes the saved emojis and marker shapes of the Channels of `account_id`.
     /// Returns `true` if any entry was removed.
-    pub fn remove_account_channel_emojis(&mut self, account_id: &AccountId) -> bool {
+    pub fn remove_account_channel_markers(&mut self, account_id: &AccountId) -> bool {
         let prefix = format!("{}:", account_id.0);
-        let before = self.channel_emojis.len();
+        let before = self.channel_emojis.len() + self.channel_markers.len();
         self.channel_emojis.retain(|k, _| !k.starts_with(&prefix));
-        self.channel_emojis.len() != before
+        self.channel_markers.retain(|k, _| !k.starts_with(&prefix));
+        self.channel_emojis.len() + self.channel_markers.len() != before
     }
 }
 
@@ -388,6 +455,38 @@ mod tests {
         let dbg = format!("{prefs:?}");
         assert!(dbg.contains("has_download_dir: true"), "{dbg}");
         assert!(!dbg.contains("secret-user"), "{dbg}");
+    }
+
+    #[test]
+    fn a_channel_has_a_marker_shape_or_an_emoji() {
+        let (one, two) = (
+            AccountId("acct-1".to_owned()),
+            AccountId("acct-2".to_owned()),
+        );
+        let id = ChannelId(7);
+        let mut prefs = UserPreferences::default();
+        assert_eq!(prefs.channel_indicator_style, ChannelIndicatorStyle::Plain);
+        assert_eq!(prefs.channel_marker(&one, id), ChannelMarker::Default);
+
+        prefs.set_channel_marker(&one, id, ChannelMarker::Square);
+        prefs.set_channel_marker(&two, id, ChannelMarker::None);
+        assert_eq!(prefs.channel_marker(&one, id), ChannelMarker::Square);
+        prefs.set_channel_emoji(&one, id, Some("🚀".to_owned()));
+        assert_eq!(prefs.channel_marker(&one, id), ChannelMarker::Default);
+        prefs.set_channel_marker(&one, id, ChannelMarker::Hash);
+        assert_eq!(prefs.channel_emoji(&one, id), None);
+        // Clearing an emoji that is not there leaves the shape.
+        prefs.set_channel_emoji(&one, id, None);
+        assert_eq!(prefs.channel_marker(&one, id), ChannelMarker::Hash);
+
+        prefs.set_channel_marker(&one, id, ChannelMarker::Default);
+        assert_eq!(prefs.channel_markers.len(), 1, "the default is not kept");
+        prefs.set_channel_marker(&one, id, ChannelMarker::Dot);
+        prefs.set_channel_emoji(&one, ChannelId(8), Some("🏠".to_owned()));
+        assert!(prefs.remove_account_channel_markers(&one));
+        assert!(!prefs.remove_account_channel_markers(&one));
+        assert!(prefs.channel_emojis.is_empty());
+        assert_eq!(prefs.channel_marker(&two, id), ChannelMarker::None);
     }
 
     #[test]

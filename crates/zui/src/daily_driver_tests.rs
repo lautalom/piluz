@@ -1742,6 +1742,12 @@ fn appearance_inline_choices_stay_within_narrow_zoomed_body_in_every_locale() {
                 "background-strength-subtle",
                 "background-strength-balanced",
                 "background-strength-vivid",
+                "channel-indicators",
+                "channel-indicator-plain",
+                "channel-indicator-dot",
+                "channel-indicator-square",
+                "channel-indicator-colored-name",
+                "channel-indicator-card",
                 "font-size-85",
                 "font-size-100",
                 "font-size-115",
@@ -1752,6 +1758,19 @@ fn appearance_inline_choices_stay_within_narrow_zoomed_body_in_every_locale() {
                     r[0] >= body[0] - 0.5 && r[0] + r[2] <= body[0] + body[2] + 0.5,
                     "{what}: {key} {r:?} overflows settings-body {body:?}"
                 );
+            }
+            let styles = [
+                "channel-indicator-plain",
+                "channel-indicator-dot",
+                "channel-indicator-square",
+                "channel-indicator-colored-name",
+                "channel-indicator-card",
+            ];
+            let group = element(&rt, "channel-indicators").rect;
+            assert_apart(&rt, &what, group, &styles);
+            for key in styles {
+                let name = element(&rt, &format!("{key}/name"));
+                assert!(!name.text_cut, "{what}: {key} is cut: {:?}", name.text);
             }
             assert_audit_clean(&rt, &what);
         }

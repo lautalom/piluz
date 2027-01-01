@@ -7,8 +7,8 @@ use serde::de::DeserializeOwned;
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
 use zmodel::{AccountId, ActiveView, ChannelId, ConversationKey, MessageId};
 pub use zmodel::{
-    BackgroundStrength, BackgroundStyle, ChannelIndicatorStyle, ThemeMode, ThemePreset,
-    UpdateFrequency, UpdateMode, UserPreferences,
+    BackgroundStrength, BackgroundStyle, ChannelIndicatorStyle, ChannelMarker, ThemeMode,
+    ThemePreset, UpdateFrequency, UpdateMode, UserPreferences,
 };
 
 use crate::{StoreError, private};
@@ -184,6 +184,12 @@ struct RawAppSettings {
     channel_emojis: BTreeMap<String, String>,
     #[serde(
         default,
+        deserialize_with = "channel_markers_or_default",
+        skip_serializing_if = "BTreeMap::is_empty"
+    )]
+    channel_markers: BTreeMap<String, ChannelMarker>,
+    #[serde(
+        default,
         deserialize_with = "or_default",
         skip_serializing_if = "is_default"
     )]
@@ -235,6 +241,7 @@ impl Serialize for AppSettings {
             background_strength: self.prefs.background_strength,
             channel_indicator_style: self.prefs.channel_indicator_style,
             channel_emojis: self.prefs.channel_emojis.clone(),
+            channel_markers: self.prefs.channel_markers.clone(),
             compact_topics: self.prefs.compact_topics,
             compact_topic_name_width: self.prefs.compact_topic_name_width,
             update_mode: self.prefs.update_mode,
@@ -266,6 +273,7 @@ impl<'de> Deserialize<'de> for AppSettings {
                 background_strength: raw.background_strength,
                 channel_indicator_style: raw.channel_indicator_style,
                 channel_emojis: raw.channel_emojis,
+                channel_markers: raw.channel_markers,
                 compact_topics: raw.compact_topics,
                 compact_topic_name_width: raw.compact_topic_name_width,
                 update_mode: raw.update_mode,
@@ -323,32 +331,39 @@ fn edit_enter_adds_line_or_default<'de, D: Deserializer<'de>>(json: D) -> Result
 fn channel_emojis_or_default<'de, D: Deserializer<'de>>(
     json: D,
 ) -> Result<BTreeMap<String, String>, D::Error> {
+    channel_map_or_default("channel_emojis", json, |value| {
+        UserPreferences::normalized_channel_emoji(Some(value.as_str()?.to_owned()))
+    })
+}
+
+fn channel_markers_or_default<'de, D: Deserializer<'de>>(
+    json: D,
+) -> Result<BTreeMap<String, ChannelMarker>, D::Error> {
+    channel_map_or_default("channel_markers", json, |value| {
+        let marker = ChannelMarker::deserialize(value).ok()?;
+        (marker != ChannelMarker::Default).then_some(marker)
+    })
+}
+
+/// Reads a map with a value per Channel and leaves out the entries `read` does not understand.
+fn channel_map_or_default<'de, D: Deserializer<'de>, T>(
+    setting: &str,
+    json: D,
+    read: impl Fn(&serde_json::Value) -> Option<T>,
+) -> Result<BTreeMap<String, T>, D::Error> {
     let value = serde_json::Value::deserialize(json)?;
     let Some(map) = value.as_object() else {
-        tracing::warn!(
-            setting = "channel_emojis",
-            %value,
-            used = "empty",
-            "a saved setting is not valid"
-        );
+        tracing::warn!(setting, %value, used = "empty", "a saved setting is not valid");
         return Ok(BTreeMap::new());
     };
     let mut out = BTreeMap::new();
     for (key, val) in map {
         let valid_key = !key.is_empty() && !key.chars().any(char::is_control);
-        let normalized = val
-            .as_str()
-            .and_then(|s| UserPreferences::normalized_channel_emoji(Some(s.to_owned())));
-        match (valid_key, normalized) {
-            (true, Some(emoji)) => {
-                out.insert(key.clone(), emoji);
+        match read(val).filter(|_| valid_key) {
+            Some(read) => {
+                out.insert(key.clone(), read);
             }
-            _ => {
-                tracing::warn!(
-                    setting = "channel_emojis",
-                    "ignoring an invalid saved channel emoji entry"
-                );
-            }
+            None => tracing::warn!(setting, "ignoring an invalid saved Channel entry"),
         }
     }
     Ok(out)
@@ -460,6 +475,10 @@ mod tests {
                     background_strength: BackgroundStrength::Vivid,
                     channel_indicator_style: ChannelIndicatorStyle::ColoredName,
                     channel_emojis: BTreeMap::from([("acct-1:7".to_owned(), "🚀".to_owned())]),
+                    channel_markers: BTreeMap::from([(
+                        "acct-1:8".to_owned(),
+                        ChannelMarker::Diamond,
+                    )]),
                     compact_topics: true,
                     compact_topic_name_width: Some(260),
                     update_mode: UpdateMode::Manual,
@@ -920,6 +939,7 @@ mod tests {
         let default_json = serde_json::to_string(&defaults)?;
         assert!(!default_json.contains("channel_indicator_style"));
         assert!(!default_json.contains("channel_emojis"));
+        assert!(!default_json.contains("channel_markers"));
 
         let mut custom = AppSettings::default();
         custom.prefs.channel_indicator_style = ChannelIndicatorStyle::ColoredName;
@@ -953,7 +973,7 @@ mod tests {
         assert!(loaded.prefs.notifications_muted);
         assert_eq!(
             loaded.prefs.channel_indicator_style,
-            ChannelIndicatorStyle::Dot
+            ChannelIndicatorStyle::Plain
         );
         assert_eq!(
             loaded.prefs.channel_emojis,
@@ -964,6 +984,120 @@ mod tests {
             serde_json::from_str(r#"{"notifications_muted": true, "channel_emojis": ["🚀"]}"#)?;
         assert!(wrong_type.prefs.notifications_muted);
         assert!(wrong_type.prefs.channel_emojis.is_empty());
+        Ok(())
+    }
+
+    /// `channel_indicator_style` as 0.19.0 has it.
+    #[derive(Debug, Default, PartialEq, Serialize, Deserialize)]
+    #[serde(rename_all = "snake_case")]
+    enum IndicatorStyle0190 {
+        #[default]
+        Dot,
+        ColoredName,
+    }
+
+    #[derive(Debug, Default, PartialEq, Serialize, Deserialize)]
+    struct Settings0190 {
+        #[serde(default)]
+        notifications_muted: bool,
+        #[serde(default, deserialize_with = "or_default")]
+        channel_indicator_style: IndicatorStyle0190,
+    }
+
+    #[test]
+    fn each_channel_indicator_style_goes_to_0_19_0_and_back() -> Result<(), serde_json::Error> {
+        use ChannelIndicatorStyle::{Card, ColoredName, Dot, Plain, Square};
+        for (style, name, old_style) in [
+            (Plain, None, IndicatorStyle0190::Dot),
+            (Dot, Some("dot"), IndicatorStyle0190::Dot),
+            (Square, Some("square"), IndicatorStyle0190::Dot),
+            (
+                ColoredName,
+                Some("colored_name"),
+                IndicatorStyle0190::ColoredName,
+            ),
+            (Card, Some("card"), IndicatorStyle0190::Dot),
+        ] {
+            let mut settings = AppSettings::default();
+            settings.prefs.notifications_muted = true;
+            settings.prefs.channel_indicator_style = style;
+            let json = serde_json::to_value(&settings)?;
+            let saved = json.get("channel_indicator_style");
+            assert_eq!(saved.and_then(|v| v.as_str()), name, "{style:?}");
+            assert_eq!(
+                serde_json::from_value::<Settings0190>(json.clone())?,
+                Settings0190 {
+                    notifications_muted: true,
+                    channel_indicator_style: old_style,
+                }
+            );
+            assert_eq!(serde_json::from_value::<AppSettings>(json)?, settings);
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn channel_markers_are_rollback_safe() -> Result<(), serde_json::Error> {
+        let mut settings = AppSettings::default();
+        let account = AccountId("acct-1".to_owned());
+        for (id, marker) in (1..).zip(ChannelMarker::ALL) {
+            settings
+                .prefs
+                .set_channel_marker(&account, ChannelId(id), marker);
+        }
+        let json = serde_json::to_value(&settings)?;
+        assert_eq!(
+            json["channel_markers"],
+            serde_json::json!({
+                "acct-1:2": "dot",
+                "acct-1:3": "square",
+                "acct-1:4": "diamond",
+                "acct-1:5": "hash",
+                "acct-1:6": "none",
+            })
+        );
+        let old: Settings0190 = serde_json::from_value(json.clone())?;
+        assert_eq!(old, Settings0190::default());
+        assert_eq!(serde_json::from_value::<AppSettings>(json)?, settings);
+
+        // An entry of a later version costs no other entry and no other setting.
+        let loaded: AppSettings = serde_json::from_str(
+            r#"{
+                "notifications_muted": true,
+                "channel_indicator_style": "card",
+                "channel_emojis": {"acct-1:7": "🚀"},
+                "channel_markers": {
+                    "acct-1:8": "hash",
+                    "acct-1:9": "octagon",
+                    "acct-1:10": 3,
+                    "acct-1:11": null,
+                    "acct-1:12": "default",
+                    "acct-1:13": {"square": 2},
+                    "": "dot",
+                    "bad\nkey": "dot"
+                }
+            }"#,
+        )?;
+        assert!(loaded.prefs.notifications_muted);
+        assert_eq!(
+            loaded.prefs.channel_indicator_style,
+            ChannelIndicatorStyle::Card
+        );
+        assert_eq!(
+            loaded.prefs.channel_emojis,
+            BTreeMap::from([("acct-1:7".to_owned(), "🚀".to_owned())])
+        );
+        assert_eq!(
+            loaded.prefs.channel_markers,
+            BTreeMap::from([("acct-1:8".to_owned(), ChannelMarker::Hash)])
+        );
+        for invalid in ["[\"dot\"]", "\"dot\"", "7", "null"] {
+            let loaded: AppSettings = serde_json::from_str(&format!(
+                r#"{{"notifications_muted": true, "channel_markers": {invalid}}}"#
+            ))?;
+            assert!(loaded.prefs.notifications_muted, "{invalid}");
+            assert!(loaded.prefs.channel_markers.is_empty(), "{invalid}");
+        }
         Ok(())
     }
 }

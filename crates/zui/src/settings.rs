@@ -10,7 +10,7 @@ use rune::{
 };
 use zmodel::{
     AccountId, BackgroundError, BackgroundStrength, BackgroundStyle, ChannelId,
-    ChannelIndicatorStyle, ThemeMode, ThemePreset, UiAction,
+    ChannelIndicatorStyle, ChannelMarker, ThemeMode, ThemePreset, UiAction,
 };
 
 use crate::background::preview_pattern;
@@ -73,6 +73,12 @@ pub enum SettingsChange {
         channel_id: ChannelId,
         emoji: Option<String>,
     },
+    /// Local marker shape for a Channel, in place of its emoji.
+    ChannelMarker {
+        account_id: AccountId,
+        channel_id: ChannelId,
+        marker: ChannelMarker,
+    },
     /// Whether the view of a Channel lists each Topic on one line.
     CompactTopics(bool),
     /// Whether Piluz looks for releases by itself.
@@ -105,6 +111,11 @@ impl SettingsChange {
                 channel_id,
                 emoji,
             } => prefs.set_channel_emoji(account_id, *channel_id, emoji.clone()),
+            Self::ChannelMarker {
+                account_id,
+                channel_id,
+                marker,
+            } => prefs.set_channel_marker(account_id, *channel_id, *marker),
             Self::CompactTopics(compact) => prefs.compact_topics = *compact,
             Self::AutomaticUpdates(automatic) => {
                 prefs.update_mode = if *automatic {
@@ -340,6 +351,25 @@ impl PiluzViewState {
             account_id,
             channel_id,
             emoji: normalized,
+        });
+    }
+
+    pub(crate) fn set_channel_marker(
+        &mut self,
+        account_id: AccountId,
+        channel_id: ChannelId,
+        marker: ChannelMarker,
+    ) {
+        let prefs = &self.shared.prefs;
+        if prefs.channel_marker(&account_id, channel_id) == marker
+            && prefs.channel_emoji(&account_id, channel_id).is_none()
+        {
+            return;
+        }
+        self.queue_setting(SettingsChange::ChannelMarker {
+            account_id,
+            channel_id,
+            marker,
         });
     }
 }
@@ -1912,15 +1942,21 @@ fn topic_list_section<S: HasViewState>(p: &Palette, v: &PiluzViewState) -> El {
 
 fn channel_indicator_name(tr: Tr, style: ChannelIndicatorStyle) -> &'static str {
     match style {
+        ChannelIndicatorStyle::Plain => t!(tr, "settings.channel_indicator_plain"),
         ChannelIndicatorStyle::Dot => t!(tr, "settings.channel_indicator_dot"),
+        ChannelIndicatorStyle::Square => t!(tr, "settings.channel_indicator_square"),
         ChannelIndicatorStyle::ColoredName => t!(tr, "settings.channel_indicator_colored_name"),
+        ChannelIndicatorStyle::Card => t!(tr, "settings.channel_indicator_card"),
     }
 }
 
 fn channel_indicator_key(style: ChannelIndicatorStyle) -> &'static str {
     match style {
+        ChannelIndicatorStyle::Plain => "channel-indicator-plain",
         ChannelIndicatorStyle::Dot => "channel-indicator-dot",
+        ChannelIndicatorStyle::Square => "channel-indicator-square",
         ChannelIndicatorStyle::ColoredName => "channel-indicator-colored-name",
+        ChannelIndicatorStyle::Card => "channel-indicator-card",
     }
 }
 

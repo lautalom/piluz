@@ -63,10 +63,11 @@ pub const DM_INBOX_PREVIEW: usize = 6;
 pub const DM_INBOX_PAGE: usize = 40;
 
 pub use zmodel::{
-    BackgroundError, BackgroundStrength, BackgroundStyle, ChannelIndicatorStyle, FONT_SIZE_DEFAULT,
-    FONT_SIZE_MAX, FONT_SIZE_MIN, FONT_SIZE_STEP, SIDEBAR_SECTION_FONT_SIZE_DEFAULT,
-    SIDEBAR_SECTION_FONT_SIZE_MAX, SIDEBAR_SECTION_FONT_SIZE_MIN, SIDEBAR_SECTION_FONT_SIZE_STEP,
-    ThemeMode, ThemePreset, UpdateFrequency, UpdateMode, UserPreferences,
+    BackgroundError, BackgroundStrength, BackgroundStyle, ChannelIndicatorStyle, ChannelMarker,
+    FONT_SIZE_DEFAULT, FONT_SIZE_MAX, FONT_SIZE_MIN, FONT_SIZE_STEP,
+    SIDEBAR_SECTION_FONT_SIZE_DEFAULT, SIDEBAR_SECTION_FONT_SIZE_MAX,
+    SIDEBAR_SECTION_FONT_SIZE_MIN, SIDEBAR_SECTION_FONT_SIZE_STEP, ThemeMode, ThemePreset,
+    UpdateFrequency, UpdateMode, UserPreferences,
 };
 
 /// How many Direct Message rows of the Inbox load an avatar, from the top of the list. The rest

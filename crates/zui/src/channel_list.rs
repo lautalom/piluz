@@ -2,8 +2,12 @@
 //! and the filter over those, the muted Channels folded at the end, and the way into the "Browse
 //! channels" dialog.
 
-use rune::{Align, Color, El, Icon, Key, KeyEvent, Side, TextEdit, Tx, col, el, icon, row, text};
-use zmodel::{ChannelId, ChannelIndicatorStyle, ConversationKey, UiAction, normalize_hex_color};
+use rune::{
+    Align, Color, El, Icon, Key, KeyEvent, ScrollSpec, Side, TextEdit, Tx, col, el, icon, row, text,
+};
+use zmodel::{
+    ChannelId, ChannelIndicatorStyle, ChannelMarker, ConversationKey, UiAction, normalize_hex_color,
+};
 
 use crate::channel_browser;
 use crate::channel_filter::{self, ChannelFilter};
@@ -11,7 +15,9 @@ use crate::channel_view::open_channel;
 use crate::composer::{self, action_button, small_button};
 use crate::fold::SearchQuery;
 use crate::i18n::{Tr, t};
-use crate::icons::{CHECK, CHEVRON_DOWN, COLLAPSE_ALL, DOTS, EXPAND_ALL, SEARCH};
+use crate::icons::{
+    AUTO, CHECK, CHEVRON_DOWN, COLLAPSE_ALL, DIAMOND, DOTS, EXPAND_ALL, HASH, NO_MARKER, SEARCH,
+};
 use crate::menu::{focus_step, menu_step, menu_text_item};
 use crate::overlay::{ActiveOverlay, ChannelCustomizeState};
 use crate::shortcuts::handle_global_chord;
@@ -20,7 +26,8 @@ use crate::state::{
     SIDEBAR_TOPIC_CAP, SIDEBAR_TOPIC_PREVIEW, TopicRow, display_topic,
 };
 use crate::theme::{
-    BODY, Palette, SECTION, SMALL, contrast_ratio, legible_channel_color, sidebar_section_style,
+    BODY, ChannelCard, Palette, SECTION, SMALL, contrast_ratio, legible_channel_color,
+    sidebar_section_style,
 };
 use crate::view::{
     empty_label, name_for, open_conversation, parse_hex_color, single_line_input, skeleton_rows,
@@ -81,6 +88,9 @@ const CHANNEL_EMOJI_CATEGORIES: [EmojiCategory; 5] = [
 
 /// Topics line up with the name of their Channel, after its chevron and colour.
 const TOPIC_INDENT: f32 = 44.0;
+
+/// Corner radius of a Channel's card.
+const CARD_RADIUS: f32 = 8.0;
 
 /// Key of the field that filters the Channels.
 pub(crate) const CHANNEL_FILTER: &str = "sidebar-channel-filter";
@@ -577,7 +587,8 @@ fn topic_filter_field<S: HasViewState>(
 /// A Channel with its header and its Topics. In the header, the chevron folds the Topics and the
 /// name opens the view of the Channel. It also has a button that filters the Topics and one that
 /// opens a menu with what else can be done with the Channel, both shown while the pointer
-/// or keyboard focus is on the header.
+/// or keyboard focus is on the header. In [`ChannelIndicatorStyle::Card`] both lie on a card in the
+/// Channel's color.
 fn channel_row<S: HasViewState>(
     p: &Palette,
     v: &PiluzViewState,
@@ -588,6 +599,12 @@ fn channel_row<S: HasViewState>(
     let ch = shown.channel;
     let id = ch.id;
     let hashed = format!("#{}", ch.name);
+    let indicator_style = v.shared.prefs.channel_indicator_style;
+    let color = ch.color.as_deref().and_then(parse_hex_color);
+    let card = (indicator_style == ChannelIndicatorStyle::Card)
+        .then(|| ChannelCard::new(color, ch.muted, p));
+    // For what is under the header. The header has its own further down.
+    let p = card.as_ref().map_or(p, |card| &card.topics);
     let mut topics: Vec<El> = shown
         .topics
         .iter()
@@ -617,9 +634,6 @@ fn channel_row<S: HasViewState>(
     let filtering_this = v.filters_topics_of(id);
     let open =
         v.channel_menu() == Some(id) || v.channel_customize().is_some_and(|c| c.channel_id == id);
-    // The menu takes the hover from the header, which would fade this button out next to it.
-    let always = open || touch;
-    let filter_topics = filter_topics_button::<S>(p, tr, id, &hashed, filtering_this, always);
     let topic_filter = v.channel_topic_filter.as_ref().filter(|_| filtering_this);
     let filter_field = topic_filter.map(|f| topic_filter_field::<S>(p, tr, f, &hashed));
     let no_matches = shown.no_matching_topics.then(|| {
@@ -632,6 +646,10 @@ fn channel_row<S: HasViewState>(
         .pr(12.0)
         .role("status")
     });
+    let p = card.as_ref().map_or(p, |card| &card.header);
+    // The menu takes the hover from the header, which would fade this button out next to it.
+    let always = open || touch;
+    let filter_topics = filter_topics_button::<S>(p, tr, id, &hashed, filtering_this, always);
     let hides_unsent = shown.hides_unsent();
     let actions_label = t!(tr, "sidebar.channel_actions");
     // Each Channel's button has its own key, which the menu anchors to.
@@ -688,16 +706,30 @@ fn channel_row<S: HasViewState>(
             .a11y_hidden(),
         );
     let active = v.open_channel_view() == Some(id);
-    let indicator_style = v.shared.prefs.channel_indicator_style;
-    let custom_emoji = v
-        .active_account()
-        .and_then(|account| v.shared.prefs.channel_emoji(account, id));
-    let indicator = if let Some(emoji) = custom_emoji {
-        Some(channel_emoji_indicator(emoji))
-    } else if indicator_style == ChannelIndicatorStyle::Dot {
-        color_dot(ch.color.as_deref())
+    let account = v.active_account();
+    let marker = account.map_or(ChannelMarker::Default, |account| {
+        v.shared.prefs.channel_marker(account, id)
+    });
+    let custom_emoji = account.and_then(|account| v.shared.prefs.channel_emoji(account, id));
+    let indicator = match (marker, custom_emoji, indicator_style) {
+        (ChannelMarker::Default, Some(emoji), _) => Some(channel_emoji_indicator(emoji)),
+        (ChannelMarker::Default, None, ChannelIndicatorStyle::Dot) => color.map(dot),
+        (ChannelMarker::Default, None, ChannelIndicatorStyle::Square) => color.map(square),
+        // Drawn as part of the name, so it has to be as legible.
+        (ChannelMarker::Hash, ..) => {
+            let ink = match &card {
+                Some(card) => card.marker,
+                None => color.map_or(p.text_muted, |color| legible_channel_color(color, p)),
+            };
+            marker_shape(marker, ink)
+        }
+        _ => marker_shape(marker, color.unwrap_or(p.text_muted)),
+    };
+    // The hash marker stands for the one the name starts with.
+    let shown_name = if marker == ChannelMarker::Hash {
+        ch.name.clone()
     } else {
-        None
+        hashed.clone()
     };
     let name_color = channel_name_color(ch.muted, ch.color.as_deref(), indicator_style, p);
     let name = row()
@@ -719,7 +751,7 @@ fn channel_row<S: HasViewState>(
         .on_press(open_channel::<S>(id))
         .children(indicator)
         .child(
-            text(hashed)
+            text(shown_name)
                 .key("name")
                 .font(BODY)
                 .color(name_color)
@@ -727,28 +759,41 @@ fn channel_row<S: HasViewState>(
                 .min_w(0.0)
                 .truncate(),
         );
-    col()
-        .key(format!("channel-{}", id.0))
+    let has_rows = filter_field.is_some() || no_matches.is_some() || !topics.is_empty();
+    let mut header = row()
+        .key("header")
+        .w_full()
+        .h(28.0)
+        .pl(4.0)
+        .pr(12.0)
+        .gap(4.0)
+        .center_y();
+    let mut whole = col().key(format!("channel-{}", id.0));
+    if let Some(card) = &card {
+        // The rows lie inside the border, and the last one clear of the rounded corners.
+        let inner = CARD_RADIUS - 1.0;
+        let below = if has_rows { 0.0 } else { inner };
+        header = header.corners([inner, inner, below, below]);
+        whole = whole
+            .mx(6.0)
+            .my(2.0)
+            .padding(1.0)
+            .pb(if has_rows { 5.0 } else { 1.0 })
+            .radius(CARD_RADIUS)
+            .fill(card.fill)
+            .border(1.0, card.border);
+    }
+    whole
         .child(
-            p.apply_active_row(
-                row()
-                    .key("header")
-                    .w_full()
-                    .h(28.0)
-                    .pl(4.0)
-                    .pr(12.0)
-                    .gap(4.0)
-                    .center_y(),
-                active,
-            )
-            .hover_group()
-            .child(toggle)
-            .child(name)
-            .child(filter_topics)
-            .child(actions)
-            .children(unsent_mark(p, hides_unsent))
-            // Last, so it lines up with the Topics' counts.
-            .children(unread_badge(p, ch.unread)),
+            p.apply_active_row(header, active)
+                .hover_group()
+                .child(toggle)
+                .child(name)
+                .child(filter_topics)
+                .child(actions)
+                .children(unsent_mark(p, hides_unsent))
+                // Last, so it lines up with the Topics' counts.
+                .children(unread_badge(p, ch.unread)),
         )
         .children(filter_field)
         .children(no_matches)
@@ -963,8 +1008,8 @@ fn color_swatch<S: HasViewState>(
         }))
 }
 
-/// The Channel customization popover: lets the user pick a Zulip-synced `#rrggbb` color and an
-/// optional local representative emoji for the Channel.
+/// The Channel customization popover: lets the user pick a Zulip-synced `#rrggbb` color and a local
+/// marker for the Channel, which is a shape or a representative emoji.
 pub(crate) fn channel_customize<S: HasViewState>(p: &Palette, v: &PiluzViewState) -> Option<El> {
     let state = v.channel_customize()?;
     let id = state.channel_id;
@@ -1066,6 +1111,7 @@ pub(crate) fn channel_customize<S: HasViewState>(p: &Palette, v: &PiluzViewState
     });
 
     let color_label = t!(tr, "channel.customize_color");
+    let marker_label = t!(tr, "channel.customize_marker");
     let emoji_label = t!(tr, "channel.customize_emoji");
     let close_label = name_for(t!(tr, "help.close"), &hashed);
 
@@ -1108,70 +1154,181 @@ pub(crate) fn channel_customize<S: HasViewState>(p: &Palette, v: &PiluzViewState
                             }),
                     ),
             )
+            // As tall as its sections, until the popover has no more room in the window.
             .child(
                 col()
-                    .key("channel-color-section")
+                    .key("channel-customize-body")
                     .w_full()
-                    .gap(6.0)
+                    .shrink()
+                    .min_h(0.0)
+                    .gap(10.0)
+                    .scroll(ScrollSpec::default())
                     .child(
-                        text(color_label)
-                            .key("label")
-                            .font(SECTION)
-                            .color(p.text_faint),
-                    )
-                    .child(
-                        row()
-                            .key("channel-color-swatches")
-                            .role("radiogroup")
-                            .label(color_label)
+                        col()
+                            .key("channel-color-section")
                             .w_full()
-                            .flex_wrap()
+                            .shrink_by(0.0)
                             .gap(6.0)
-                            .children(swatches),
-                    ),
-            )
-            .child(
-                col()
-                    .key("channel-emoji-section")
-                    .w_full()
-                    .gap(6.0)
-                    .child(
-                        row()
-                            .key("channel-emoji-header")
-                            .w_full()
-                            .center_y()
-                            .justify_between()
                             .child(
-                                text(emoji_label)
+                                text(color_label)
                                     .key("label")
                                     .font(SECTION)
                                     .color(p.text_faint),
                             )
-                            .children(clear_emoji),
+                            .child(
+                                row()
+                                    .key("channel-color-swatches")
+                                    .role("radiogroup")
+                                    .label(color_label)
+                                    .w_full()
+                                    .flex_wrap()
+                                    .gap(6.0)
+                                    .children(swatches),
+                            ),
                     )
                     .child(
-                        row()
-                            .key("channel-emoji-categories")
-                            .role("tablist")
-                            .label(emoji_label)
+                        col()
+                            .key("channel-marker-section")
                             .w_full()
-                            .flex_wrap()
-                            .gap(2.0)
-                            .children(cat_tabs),
+                            .shrink_by(0.0)
+                            .gap(6.0)
+                            .child(
+                                text(marker_label)
+                                    .key("label")
+                                    .font(SECTION)
+                                    .color(p.text_faint),
+                            )
+                            .child(
+                                row()
+                                    .key("channel-markers")
+                                    .role("radiogroup")
+                                    .label(marker_label)
+                                    .w_full()
+                                    .flex_wrap()
+                                    .gap(4.0)
+                                    .children(marker_choices::<S>(p, v, ch)),
+                            ),
                     )
                     .child(
-                        row()
-                            .key("channel-emoji-grid")
-                            .role("radiogroup")
-                            .label(active_cat_label)
+                        col()
+                            .key("channel-emoji-section")
                             .w_full()
-                            .flex_wrap()
-                            .gap(4.0)
-                            .children(emoji_buttons),
+                            .shrink_by(0.0)
+                            .gap(6.0)
+                            .child(
+                                row()
+                                    .key("channel-emoji-header")
+                                    .w_full()
+                                    .center_y()
+                                    .justify_between()
+                                    .child(
+                                        text(emoji_label)
+                                            .key("label")
+                                            .font(SECTION)
+                                            .color(p.text_faint),
+                                    )
+                                    .children(clear_emoji),
+                            )
+                            .child(
+                                row()
+                                    .key("channel-emoji-categories")
+                                    .role("tablist")
+                                    .label(emoji_label)
+                                    .w_full()
+                                    .flex_wrap()
+                                    .gap(2.0)
+                                    .children(cat_tabs),
+                            )
+                            .child(
+                                row()
+                                    .key("channel-emoji-grid")
+                                    .role("radiogroup")
+                                    .label(active_cat_label)
+                                    .w_full()
+                                    .flex_wrap()
+                                    .gap(4.0)
+                                    .children(emoji_buttons),
+                            ),
                     ),
             )
             .anchored_fit(actions_key(id), Side::Bottom, Align::Start, 4.0),
     )
+}
+
+/// The shapes a Channel can have before its name, and the choice to leave it to the style.
+fn marker_choices<S: HasViewState>(p: &Palette, v: &PiluzViewState, ch: &ChannelRow) -> Vec<El> {
+    let tr = v.tr();
+    let id = ch.id;
+    let account = v.active_account();
+    let prefs = &v.shared.prefs;
+    let marker = account.map_or(ChannelMarker::Default, |a| prefs.channel_marker(a, id));
+    // An emoji takes the place of a shape, so then none is chosen.
+    let current = (marker != ChannelMarker::Default
+        || account.is_none_or(|a| prefs.channel_emoji(a, id).is_none()))
+    .then_some(marker);
+    let color = ch.color.as_deref().and_then(parse_hex_color);
+    let ink = color.unwrap_or(p.text_muted);
+    ChannelMarker::ALL
+        .into_iter()
+        .map(|marker| {
+            let (key, label) = match marker {
+                ChannelMarker::Default => (
+                    "channel-marker-default",
+                    t!(tr, "channel.customize_marker_default"),
+                ),
+                ChannelMarker::Dot => {
+                    ("channel-marker-dot", t!(tr, "channel.customize_marker_dot"))
+                }
+                ChannelMarker::Square => (
+                    "channel-marker-square",
+                    t!(tr, "channel.customize_marker_square"),
+                ),
+                ChannelMarker::Diamond => (
+                    "channel-marker-diamond",
+                    t!(tr, "channel.customize_marker_diamond"),
+                ),
+                ChannelMarker::Hash => (
+                    "channel-marker-hash",
+                    t!(tr, "channel.customize_marker_hash"),
+                ),
+                ChannelMarker::None => (
+                    "channel-marker-none",
+                    t!(tr, "channel.customize_marker_none"),
+                ),
+            };
+            let picture = match marker {
+                ChannelMarker::Default => Some(marker_icon("icon", &AUTO, 16.0, p.text_muted)),
+                ChannelMarker::None => Some(marker_icon("icon", &NO_MARKER, 16.0, p.text_muted)),
+                ChannelMarker::Hash => marker_shape(marker, legible_channel_color(ink, p)),
+                _ => marker_shape(marker, ink),
+            };
+            let on = current == Some(marker);
+            let account = account.cloned();
+            el().key(key)
+                .role("radio")
+                .label(label)
+                .help(label)
+                .checked(on)
+                .size(30.0, 30.0)
+                .shrink_by(0.0)
+                .radius(6.0)
+                .center()
+                .fill(if on {
+                    p.accent.alpha(0.2)
+                } else {
+                    Color::TRANSPARENT
+                })
+                .border(1.0, if on { p.accent } else { Color::TRANSPARENT })
+                .hover(p.raised)
+                .on_press(move |s: &mut S| {
+                    if let Some(account_id) = account.clone() {
+                        s.view_state_mut()
+                            .set_channel_marker(account_id, id, marker);
+                    }
+                })
+                .children(picture)
+        })
+        .collect()
 }
 
 /// A representative emoji drawn before a Channel's name in place of the color dot.
@@ -1205,15 +1362,44 @@ pub(crate) fn channel_name_color(
 
 /// A dot in a Channel's colour, if it has one that can be drawn.
 pub(crate) fn color_dot(color: Option<&str>) -> Option<El> {
-    let color = parse_hex_color(color?)?;
-    Some(
-        el().key("color")
-            .size(8.0, 8.0)
-            .radius(4.0)
-            .shrink_by(0.0)
-            .fill(color)
-            .a11y_hidden(),
-    )
+    color.and_then(parse_hex_color).map(dot)
+}
+
+fn dot(color: Color) -> El {
+    el().key("color")
+        .size(8.0, 8.0)
+        .radius(4.0)
+        .shrink_by(0.0)
+        .fill(color)
+        .a11y_hidden()
+}
+
+fn square(color: Color) -> El {
+    el().key("color-square")
+        .size(10.0, 10.0)
+        .radius(3.0)
+        .shrink_by(0.0)
+        .fill(color)
+        .a11y_hidden()
+}
+
+fn marker_icon(key: &'static str, picture: &'static Icon, size: f32, ink: Color) -> El {
+    icon(picture, size)
+        .key(key)
+        .color(ink)
+        .shrink_by(0.0)
+        .a11y_hidden()
+}
+
+/// The shape of `marker` in `ink`. [`ChannelMarker::Default`] and [`ChannelMarker::None`] have none.
+fn marker_shape(marker: ChannelMarker, ink: Color) -> Option<El> {
+    Some(match marker {
+        ChannelMarker::Default | ChannelMarker::None => return None,
+        ChannelMarker::Dot => dot(ink),
+        ChannelMarker::Square => square(ink),
+        ChannelMarker::Diamond => marker_icon("color-diamond", &DIAMOND, 11.0, ink),
+        ChannelMarker::Hash => marker_icon("color-hash", &HASH, 14.0, ink),
+    })
 }
 
 fn filter_text<S: HasViewState>(s: &mut S) -> &mut TextEdit {

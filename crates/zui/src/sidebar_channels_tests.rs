@@ -10,9 +10,16 @@ use crate::daily_driver_tests::{
 };
 use crate::i18n::translated_and_english_locales;
 use crate::layout_tests::{
-    SHORT, assert_audit_clean, element, press, settle, show, sized, type_text, within,
+    SHORT, TILED, assert_apart, assert_audit_clean, element, press, scroll_to_top, settle, show,
+    sized, type_text, within,
 };
-use crate::{ChannelTopicFilterState, PiluzViewState, demo_channels_app_state};
+use crate::polish_tests::checked;
+use crate::theme::{ChannelCard, palette};
+use crate::view::parse_hex_color;
+use crate::{
+    ChannelCustomizeState, ChannelIndicatorStyle, ChannelMarker, ChannelTopicFilterState,
+    PiluzViewState, ThemePreset, demo_channels_app_state,
+};
 
 type Window = Runtime<PiluzViewState>;
 
@@ -70,6 +77,23 @@ fn filter_topics(rt: &mut Window, query: &str) {
 fn escape(rt: &mut Window) {
     press(rt, Key::Escape);
     settle(rt);
+}
+
+/// The keys of what is drawn before the name of Channel `id`.
+fn markers(rt: &Window, id: ChannelId) -> Vec<String> {
+    let within = format!("channel-{}/header/open/", id.0);
+    rt.elements()
+        .into_iter()
+        .filter(|e| !e.exiting)
+        .filter_map(|e| Some(e.path.split_once(&within)?.1.to_owned()))
+        .filter(|key| key != "name" && !key.contains('/'))
+        .collect()
+}
+
+fn in_style(app: &AppState, style: ChannelIndicatorStyle) -> PiluzViewState {
+    let mut v = view_of(app);
+    v.shared.prefs.channel_indicator_style = style;
+    v
 }
 
 fn summaries(names: impl Iterator<Item = String>) -> Vec<TopicSummary> {
@@ -867,8 +891,8 @@ fn channel_customize_popover_changes_color_and_emoji_and_clears() {
     let account_id = app.accounts[0].id.clone();
     let mut rt = sized(view_of(&app), TALL);
 
-    // Initially, general shows its color dot and no custom emoji.
-    assert!(has(&rt, "channel-3/header/open/color"));
+    // Initially, general shows neither a color dot nor a custom emoji.
+    assert!(!has(&rt, "channel-3/header/open/color"));
     assert!(!has(&rt, "channel-3/header/open/channel-emoji"));
 
     // Open Channel menu -> Customize channel.
@@ -905,19 +929,19 @@ fn channel_customize_popover_changes_color_and_emoji_and_clears() {
         rt.state.shared.prefs.channel_emoji(&account_id, GENERAL),
         Some("🚀")
     );
-    // Sidebar now renders the representative emoji in place of the color dot.
+    // Sidebar now renders the representative emoji.
     assert!(has(&rt, "channel-3/header/open/channel-emoji"));
     assert!(!has(&rt, "channel-3/header/open/color"));
     assert!(has(&rt, "channel-emoji-clear"));
 
-    // Clear the emoji -> dot returns and Clear button disappears.
+    // Clear the emoji -> only the name is left and the Clear button disappears.
     click(&mut rt, "channel-emoji-clear");
     assert_eq!(
         rt.state.shared.prefs.channel_emoji(&account_id, GENERAL),
         None
     );
     assert!(!has(&rt, "channel-3/header/open/channel-emoji"));
-    assert!(has(&rt, "channel-3/header/open/color"));
+    assert!(!has(&rt, "channel-3/header/open/color"));
     assert!(!has(&rt, "channel-emoji-clear"));
 
     // Escape closes the popover and returns focus to the Channel's menu button.
@@ -957,22 +981,39 @@ fn channel_customize_popover_changes_color_and_emoji_and_clears() {
 }
 
 #[test]
-fn channel_indicator_style_switches_between_dot_and_colored_name_with_emoji() {
+fn channel_indicator_style_starts_plain_and_switches_to_dot_and_colored_name() {
     let app = demo_channels_app_state();
     let account_id = app.accounts[0].id.clone();
     let mut rt = sized(view_of(&app), TALL);
 
-    // Default style is Dot.
+    // Default style is Plain: the name alone, in the color of other text.
     assert_eq!(
         rt.state.shared.prefs.channel_indicator_style,
-        crate::ChannelIndicatorStyle::Dot
+        ChannelIndicatorStyle::Plain
     );
-    assert!(has(&rt, "channel-3/header/open/color"));
     let p = crate::theme::palette(crate::ThemePreset::Default, true);
+    assert_eq!(markers(&rt, GENERAL), [""; 0]);
+    assert_eq!(
+        element(&rt, "channel-3/header/open/name").text_color,
+        Some(p.text)
+    );
+    assert_eq!(
+        element(&rt, "channel-3/header").effective_fill,
+        Some(p.row_sidebar)
+    );
+
+    rt.state
+        .open_settings_at(crate::settings::SettingsSection::Appearance);
+    settle(&mut rt);
+    assert!(checked(&rt, "Text only") && !checked(&rt, "Color dot"));
+    click(&mut rt, "channel-indicator-dot");
+    rt.state.close_settings();
+    settle(&mut rt);
+    assert_eq!(markers(&rt, GENERAL), ["color"]);
     let dot_color = crate::channel_list::channel_name_color(
         false,
         Some("#76ce90"),
-        crate::ChannelIndicatorStyle::Dot,
+        ChannelIndicatorStyle::Dot,
         &p,
     );
     assert_eq!(dot_color, p.text);
@@ -984,7 +1025,7 @@ fn channel_indicator_style_switches_between_dot_and_colored_name_with_emoji() {
     click(&mut rt, "channel-indicator-colored-name");
     assert_eq!(
         rt.state.shared.prefs.channel_indicator_style,
-        crate::ChannelIndicatorStyle::ColoredName
+        ChannelIndicatorStyle::ColoredName
     );
     rt.state.close_settings();
     settle(&mut rt);
@@ -996,7 +1037,7 @@ fn channel_indicator_style_switches_between_dot_and_colored_name_with_emoji() {
     let colored = crate::channel_list::channel_name_color(
         false,
         Some("#76ce90"),
-        crate::ChannelIndicatorStyle::ColoredName,
+        ChannelIndicatorStyle::ColoredName,
         &p,
     );
     assert_ne!(colored, p.text);
@@ -1004,7 +1045,7 @@ fn channel_indicator_style_switches_between_dot_and_colored_name_with_emoji() {
         crate::channel_list::channel_name_color(
             true,
             Some("#76ce90"),
-            crate::ChannelIndicatorStyle::ColoredName,
+            ChannelIndicatorStyle::ColoredName,
             &p,
         ),
         p.text_faint
@@ -1018,4 +1059,268 @@ fn channel_indicator_style_switches_between_dot_and_colored_name_with_emoji() {
     assert!(has(&rt, "channel-3/header/open/channel-emoji"));
     assert!(!has(&rt, "channel-3/header/open/color"));
     assert_audit_clean(&rt, "colored channel name mode with emoji");
+}
+
+#[test]
+fn each_indicator_style_draws_its_marker_and_a_channel_can_override_it() {
+    use ChannelIndicatorStyle::{Card, ColoredName, Dot, Plain, Square};
+    let app = demo_channels_app_state();
+    let mut rt = sized(view_of(&app), TALL);
+    for (style, drawn) in [
+        (Plain, None),
+        (Dot, Some("color")),
+        (Square, Some("color-square")),
+        (ColoredName, None),
+        (Card, None),
+    ] {
+        for (marker, expected) in [
+            (ChannelMarker::Default, drawn),
+            (ChannelMarker::Dot, Some("color")),
+            (ChannelMarker::Square, Some("color-square")),
+            (ChannelMarker::Diamond, Some("color-diamond")),
+            (ChannelMarker::Hash, Some("color-hash")),
+            (ChannelMarker::None, None),
+        ] {
+            let what = format!("{style:?} {marker:?}");
+            let mut v = in_style(&app, style);
+            v.set_channel_marker(demo(), GENERAL, marker);
+            show(&mut rt, v);
+            assert_eq!(
+                markers(&rt, GENERAL),
+                Vec::from_iter(expected.map(str::to_owned)),
+                "{what}"
+            );
+            // The override is for one Channel.
+            assert_eq!(
+                markers(&rt, DESIGN),
+                Vec::from_iter(drawn.map(str::to_owned)),
+                "{what}"
+            );
+            // The hash marker is not followed by another one.
+            let name = element(&rt, "channel-3/header/open/name");
+            let shown = if marker == ChannelMarker::Hash {
+                "general"
+            } else {
+                "#general"
+            };
+            assert_eq!(name.text.as_deref(), Some(shown), "{what}");
+            let label = element(&rt, "channel-3/header/open").label;
+            assert!(
+                label.is_some_and(|label| label.starts_with("#general")),
+                "{what}"
+            );
+            if let Some(key) = expected {
+                let shape = element(&rt, &format!("channel-3/header/open/{key}")).rect;
+                assert!(
+                    shape[0] + shape[2] <= name.rect[0],
+                    "{what}: {shape:?} over {:?}",
+                    name.rect
+                );
+            }
+            assert_audit_clean(&rt, &what);
+        }
+        let mut v = in_style(&app, style);
+        v.set_channel_emoji(demo(), GENERAL, Some("🏠".to_owned()));
+        show(&mut rt, v);
+        assert_eq!(markers(&rt, GENERAL), ["channel-emoji"], "{style:?}");
+    }
+}
+
+#[test]
+fn a_card_holds_the_channel_and_its_topics_collapsed_and_expanded() {
+    let app = demo_channels_app_state();
+    let mut rt = sized(in_style(&app, ChannelIndicatorStyle::Card), TALL);
+    let p = palette(ThemePreset::Default, true);
+    let color = |rt: &Window, id: ChannelId| {
+        let channel = rt.state.sidebar.channels.iter().find(|c| c.id == id);
+        channel.and_then(|c| parse_hex_color(c.color.as_deref()?))
+    };
+    let alpha = |rt: &Window, key: &str| element(rt, key).effective_fill.map_or(0.0, |c| c.a);
+
+    // Away from the rows, which would be drawn hovered.
+    rt.pointer_leave();
+    settle(&mut rt);
+    let card = ChannelCard::new(color(&rt, GENERAL), false, &p);
+    let whole = element(&rt, "channel-3");
+    assert!(whole.radius > 0.0 && whole.border_color.is_some());
+    assert_eq!(whole.effective_fill, Some(card.fill));
+    assert_eq!(
+        element(&rt, "channel-3/header").effective_fill,
+        Some(card.header.row_sidebar)
+    );
+    assert!(
+        alpha(&rt, "channel-3/header") > alpha(&rt, "channel-3"),
+        "the header is more opaque than what is behind the Topics"
+    );
+    let rows = topics(&rt, GENERAL);
+    assert!(!rows.is_empty());
+    for i in 0..rows.len() {
+        let row = element(&rt, &format!("channel-3/topic-{i}"));
+        assert!(within(row.rect, whole.rect), "{i}: {:?}", row.rect);
+        let fill = row.effective_fill.map_or(0.0, |c| c.a);
+        let active = rt
+            .state
+            .sidebar
+            .channels
+            .iter()
+            .any(|c| c.id == GENERAL && c.topics.get(i).is_some_and(|topic| topic.active));
+        // The card shows through every row but the active one.
+        assert_eq!(fill, if active { 1.0 } else { 0.0 }, "{i}");
+    }
+    let next = element(&rt, "channel-9").rect;
+    assert!(
+        next[1] > whole.rect[1] + whole.rect[3],
+        "the cards are apart"
+    );
+    assert_audit_clean(&rt, "expanded cards");
+
+    // Collapsed, the card is only its header.
+    click(&mut rt, "channel-3/header/toggle");
+    rt.pointer_leave();
+    settle(&mut rt);
+    assert!(topics(&rt, GENERAL).is_empty());
+    let (whole, header) = (element(&rt, "channel-3"), element(&rt, "channel-3/header"));
+    assert!(within(header.rect, whole.rect));
+    assert_eq!(whole.rect[3], header.rect[3] + 2.0, "the border around it");
+    assert_eq!(header.effective_fill, Some(card.header.row_sidebar));
+    assert_audit_clean(&rt, "a collapsed card");
+
+    // A muted Channel has a fainter card and a fainter name.
+    click(&mut rt, "muted-channels-toggle");
+    rt.pointer_leave();
+    settle(&mut rt);
+    let full = ChannelCard::new(color(&rt, RANDOM), false, &p);
+    assert!(alpha(&rt, "channel-21") < full.fill.a);
+    assert!(alpha(&rt, "channel-21/header") < full.header.row_sidebar.a);
+    let name = element(&rt, "channel-21/header/open/name").text_color;
+    assert_ne!(name, Some(p.text));
+    assert_audit_clean(&rt, "muted cards");
+}
+
+#[test]
+fn hovered_and_active_rows_stand_out_on_a_card() {
+    let mut app = demo_channels_app_state();
+    let first = app.accounts[0].topics[&GENERAL][0].name.clone();
+    app.accounts[0].set_active_view(Some(ActiveView::Conversation(topic(GENERAL, &first))));
+    let mut rt = sized(in_style(&app, ChannelIndicatorStyle::Card), TALL);
+    let p = palette(ThemePreset::Default, true);
+    let active = element(&rt, "channel-3/topic-0");
+    assert_eq!(active.effective_fill.map(|c| c.a), Some(1.0));
+    assert!(active.border_color.is_some(), "the edge");
+    assert_eq!(
+        element(&rt, "channel-3/topic-0/name").text_color,
+        Some(p.text)
+    );
+    for key in ["channel-3/topic-1", "channel-3/header/open"] {
+        let [x, y, w, h] = element(&rt, key).rect;
+        let row = key.trim_end_matches("/open");
+        rt.pointer_leave();
+        settle(&mut rt);
+        let rest = element(&rt, row).effective_fill;
+        rt.pointer_move(x + w / 2.0, y + h / 2.0);
+        settle(&mut rt);
+        assert_ne!(element(&rt, row).effective_fill, rest, "{row}");
+    }
+}
+
+#[test]
+fn the_customize_popover_picks_a_shape_or_an_emoji() {
+    let app = demo_channels_app_state();
+    let mut rt = sized(view_of(&app), TALL);
+    click(&mut rt, "channel-actions-3");
+    click(&mut rt, "channel-menu/customize-channel");
+    let chosen = |rt: &Window| -> Vec<String> {
+        rt.elements()
+            .into_iter()
+            .filter(|e| !e.exiting && e.fill.a > 0.0)
+            .filter_map(|e| e.key)
+            .filter(|key| key.starts_with("channel-marker-"))
+            .collect()
+    };
+    assert_eq!(chosen(&rt), ["channel-marker-default"]);
+    for (key, marker, drawn) in [
+        ("channel-marker-dot", ChannelMarker::Dot, "color"),
+        (
+            "channel-marker-square",
+            ChannelMarker::Square,
+            "color-square",
+        ),
+        (
+            "channel-marker-diamond",
+            ChannelMarker::Diamond,
+            "color-diamond",
+        ),
+        ("channel-marker-hash", ChannelMarker::Hash, "color-hash"),
+    ] {
+        click(&mut rt, key);
+        let prefs = &rt.state.shared.prefs;
+        assert_eq!(prefs.channel_marker(&demo(), GENERAL), marker);
+        assert_eq!(chosen(&rt), [key]);
+        assert_eq!(markers(&rt, GENERAL), [drawn]);
+    }
+    // An emoji takes the place of the shape, and a shape that of the emoji.
+    click(&mut rt, "channel-emoji-0");
+    assert_eq!(chosen(&rt), [""; 0]);
+    assert_eq!(markers(&rt, GENERAL), ["channel-emoji"]);
+    assert!(rt.state.shared.prefs.channel_markers.is_empty());
+    click(&mut rt, "channel-marker-none");
+    assert_eq!(chosen(&rt), ["channel-marker-none"]);
+    assert_eq!(markers(&rt, GENERAL), [""; 0]);
+    assert!(rt.state.shared.prefs.channel_emojis.is_empty());
+    click(&mut rt, "channel-emoji-0");
+    click(&mut rt, "channel-marker-default");
+    assert_eq!(chosen(&rt), ["channel-marker-default"]);
+    assert!(rt.state.shared.prefs.channel_emojis.is_empty());
+    assert!(rt.state.shared.prefs.channel_markers.is_empty());
+}
+
+#[test]
+fn the_customize_popover_fits_in_every_locale() {
+    let app = demo_channels_app_state();
+    for size in [SHORT, TILED, (380.0, 508.0)] {
+        let mut rt = sized(view_of(&app), size);
+        for locale in translated_and_english_locales() {
+            let mut v = in_locale(&app, locale);
+            v.sidebar_open = Some(true);
+            v.open_overlay(crate::ActiveOverlay::ChannelCustomize(
+                ChannelCustomizeState {
+                    channel_id: GENERAL,
+                    emoji_category: 0,
+                },
+            ));
+            show(&mut rt, v);
+            let what = format!("{size:?} {locale}");
+            let popover = element(&rt, "channel-customize").rect;
+            assert!(
+                within(popover, [0.0, 0.0, size.0, size.1]),
+                "{what}: {popover:?}"
+            );
+            let parts = ["channel-customize-header", "channel-customize-body"];
+            assert_apart(&rt, &what, popover, &parts);
+            // The sections can be taller than the window leaves room for, and then they scroll.
+            let column = [popover[0], -1000.0, popover[2], 3000.0];
+            let sections = [
+                "channel-color-section",
+                "channel-marker-section",
+                "channel-emoji-section",
+            ];
+            assert_apart(&rt, &what, column, &sections);
+            let shapes = [
+                "channel-marker-default",
+                "channel-marker-dot",
+                "channel-marker-square",
+                "channel-marker-diamond",
+                "channel-marker-hash",
+                "channel-marker-none",
+            ];
+            assert_apart(&rt, &what, column, &shapes);
+            assert_audit_clean(&rt, &what);
+            let body = element(&rt, "channel-customize-body").rect;
+            rt.wheel(body[0] + 20.0, body[1] + body[3] / 2.0, -10_000.0);
+            settle(&mut rt);
+            let last = element(&rt, "channel-emoji-grid").rect;
+            assert!(within(last, body), "{what}: {last:?} in {body:?}");
+            scroll_to_top(&mut rt, "channel-customize-body");
+        }
+    }
 }

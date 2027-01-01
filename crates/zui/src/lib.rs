@@ -142,10 +142,10 @@ pub use rune_kit::math::Client as MathClient;
 pub use settings::{SettingsChange, offers_language};
 pub use state::{
     BackgroundError, BackgroundStrength, BackgroundStyle, CachedOrgs, ChannelIndicatorStyle,
-    ChannelRow, ChannelTopicFilterState, ChannelTopicRow, ConversationView, DM_INBOX_PAGE,
-    DM_INBOX_PEOPLE_CAP, DM_INBOX_PREVIEW, DM_INBOX_RECENT_AVATAR_CAP, DmRow, DownloadNotice,
-    DraftRow, FONT_SIZE_DEFAULT, FONT_SIZE_MAX, FONT_SIZE_MIN, HasViewState, HitOrigin,
-    LoginFormState, LoginSubmission, MESSAGE_LIST, MessageRow, OrgRailItem, OutboxRow,
+    ChannelMarker, ChannelRow, ChannelTopicFilterState, ChannelTopicRow, ConversationView,
+    DM_INBOX_PAGE, DM_INBOX_PEOPLE_CAP, DM_INBOX_PREVIEW, DM_INBOX_RECENT_AVATAR_CAP, DmRow,
+    DownloadNotice, DraftRow, FONT_SIZE_DEFAULT, FONT_SIZE_MAX, FONT_SIZE_MIN, HasViewState,
+    HitOrigin, LoginFormState, LoginSubmission, MESSAGE_LIST, MessageRow, OrgRailItem, OutboxRow,
     OutboxStatus, PendingSsoCheck, PendingSsoStart, PersonRow, PiluzViewState, ReactionPill,
     ReadingPlace, RowStart, SIDEBAR_PEOPLE_CAP, SIDEBAR_PEOPLE_PREVIEW,
     SIDEBAR_SECTION_FONT_SIZE_DEFAULT, SIDEBAR_SECTION_FONT_SIZE_MAX,
