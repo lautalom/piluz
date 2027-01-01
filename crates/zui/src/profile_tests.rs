@@ -10,10 +10,10 @@ use zmodel::{
 use crate::demo::DEMO_REALM;
 use crate::i18n::translated_and_english_locales;
 use crate::layout_tests::{
-    SHORT, TILED, assert_audit_clean, element, press, settle, show, sized, within,
+    SHORT, TILED, assert_apart, assert_audit_clean, element, press, settle, show, sized, within,
 };
-use crate::tests::frames;
-use crate::{PiluzViewState, demo_channels_app_state};
+use crate::profile::PROFILE_AVATAR_SIZE;
+use crate::{MediaSlot, PiluzViewState, demo_channels_app_state};
 
 type Window = Runtime<PiluzViewState>;
 
@@ -335,53 +335,69 @@ fn the_picture_section_fits_in_every_locale() {
     }
 }
 
-/// The avatar, the name, and both buttons, as `[x, y, width, height]`.
-fn picture_parts(rt: &Window) -> [[f32; 4]; 4] {
-    ["profile/identity/avatar", "identity/user", CHANGE, REMOVE].map(|key| element(rt, key).rect)
-}
-
-fn middle([_, y, _, h]: [f32; 4]) -> f32 {
-    y + h / 2.0
-}
-
 #[test]
-fn the_buttons_sit_beside_the_name_where_there_is_room() {
-    for size in [SHORT, TILED, (1400.0, 900.0)] {
-        let mut rt = sized(settings(&app()), size);
-        for locale in translated_and_english_locales() {
-            let mut v = settings(&app());
-            v.set_locale(locale);
-            show(&mut rt, v);
-            let what = format!("{size:?} {locale}");
-            let [avatar, name, change, remove] = picture_parts(&rt);
-            assert_eq!(change[1], remove[1], "{what}: one row");
-            assert!((middle(change) - middle(avatar)).abs() <= 1.0, "{what}");
-            assert!(change[0] >= name[0] + name[2], "{what}: after the name");
-            assert!(name[2] >= 60.0, "{what}: the name keeps room");
+fn the_profile_picture_preview_is_enlarged_and_beside_user_controls() {
+    for has_image in [false, true] {
+        for size in [SHORT, TILED] {
+            let v = if has_image {
+                PiluzViewState::demo_settings()
+            } else {
+                let mut app = app();
+                set_picture(&mut app.accounts[0], None);
+                settings(&app)
+            };
+            let rt = sized(v, size);
+            let what = format!("has_image={has_image} {size:?}");
+            let area = element(&rt, "/settings-picture").rect;
+            let avatar = element(&rt, "settings-picture/profile/avatar").rect;
+            assert!(
+                avatar[2] >= 64.0 && (avatar[2] - PROFILE_AVATAR_SIZE).abs() < 0.5,
+                "{what}: {avatar:?}"
+            );
+            assert!(
+                (avatar[2] - avatar[3]).abs() < 0.5,
+                "{what}: avatar should stay square {avatar:?}"
+            );
+            let who = element(&rt, "settings-picture/profile/who").rect;
+            assert!(
+                who[0] >= avatar[0] + avatar[2] - 0.5,
+                "{what}: who {who:?} should sit beside avatar {avatar:?}"
+            );
+            if has_image {
+                assert_apart(
+                    &rt,
+                    &what,
+                    area,
+                    &[
+                        "settings-picture/profile/avatar/img",
+                        "settings-picture/profile/who/user",
+                        CHANGE,
+                        REMOVE,
+                    ],
+                );
+            } else {
+                assert!(has(&rt, "settings-picture/profile/avatar/face/initials"));
+                assert_apart(
+                    &rt,
+                    &what,
+                    area,
+                    &[
+                        "settings-picture/profile/avatar/face",
+                        "settings-picture/profile/who/user",
+                        CHANGE,
+                    ],
+                );
+            }
+            assert_audit_clean(&rt, &what);
         }
     }
 }
 
 #[test]
-fn a_narrow_dialog_puts_the_buttons_under_the_name() {
-    // The smallest dialog, and a window narrower than it.
-    for size in [(1400.0, 900.0), (360.0, 640.0)] {
-        let mut v = settings(&app());
-        v.set_locale("it");
-        let mut rt = sized(v, size);
-        let [x, y, w, h] = element(&rt, "settings/resize-corner").rect;
-        let (x, y) = (x + w / 2.0, y + h / 2.0);
-        rt.pointer_down(x, y);
-        frames(&mut rt, 1);
-        rt.pointer_move(x - 2000.0, y - 2000.0);
-        frames(&mut rt, 1);
-        rt.pointer_up(x - 2000.0, y - 2000.0);
-        settle(&mut rt);
-        let what = format!("{size:?}");
-        let [avatar, _, change, remove] = picture_parts(&rt);
-        assert!(change[1] >= avatar[1] + avatar[3], "{what}");
-        let area = element(&rt, "/settings-picture").rect;
-        assert!(within(change, area) && within(remove, area), "{what}");
-        assert_audit_clean(&rt, &what);
-    }
+fn avatar_decode_slot_covers_profile_preview_size() {
+    let slot = MediaSlot::Avatar.max_pt();
+    assert!(
+        slot[0] >= PROFILE_AVATAR_SIZE && slot[1] >= PROFILE_AVATAR_SIZE,
+        "MediaSlot::Avatar {slot:?} should cover PROFILE_AVATAR_SIZE ({PROFILE_AVATAR_SIZE})"
+    );
 }

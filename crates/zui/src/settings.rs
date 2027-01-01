@@ -477,7 +477,7 @@ fn switch_row(p: &Palette, key: &'static str, label: &'static str, hint: &str, o
         .w_full()
         .gap(12.0)
         .px(8.0)
-        .py(6.0)
+        .py(5.0)
         .radius(6.0)
         .center_y()
         .hover(p.raised)
@@ -524,15 +524,20 @@ pub(crate) fn choice(p: &Palette, key: String, name: &'static str, on: bool) -> 
         )
 }
 
-/// A row of [`choice`]s under the accessible name `label`.
-pub(crate) fn choices(key: &'static str, label: &'static str) -> El {
+/// A row of [`choice`]s that sizes to its contents and wraps within the row it shares.
+fn inline_choices(key: &'static str, label: &'static str) -> El {
     row()
         .key(key)
         .role("radiogroup")
         .label(label)
-        .w_full()
+        .max_w_full()
         .flex_wrap()
         .gap(6.0)
+}
+
+/// A full-width row of [`choice`]s under the accessible name `label`.
+pub(crate) fn choices(key: &'static str, label: &'static str) -> El {
+    inline_choices(key, label).w_full()
 }
 
 /// One language to pick. `locale` is `None` for the system's.
@@ -1277,6 +1282,7 @@ fn theme_preview_card<S: HasViewState>(
     p: &Palette,
     preset: ThemePreset,
     name: &'static str,
+    width: f32,
     on: bool,
 ) -> El {
     let tp = theme::palette(preset, p.is_dark);
@@ -1446,7 +1452,7 @@ fn theme_preview_card<S: HasViewState>(
         .role("radio")
         .label(name)
         .checked(on)
-        .w(118.0)
+        .w(width)
         .max_w_full()
         .padding(3.5)
         .gap(3.0)
@@ -1466,11 +1472,12 @@ fn theme_preset_section<S: HasViewState>(p: &Palette, v: &PiluzViewState) -> El 
     let tr = v.tr();
     let label = t!(tr, "settings.theme_preset");
     let current = v.shared.prefs.theme_preset;
+    let card_width = if v.narrow_window { 118.0 } else { 148.0 };
     section(p, "settings-theme-preset", label).child(choices("theme-presets", label).children(
         ThemePreset::ALL.map(|preset| {
             let on = current == preset;
             let name = theme_preset_name(tr, preset);
-            theme_preview_card::<S>(p, preset, name, on)
+            theme_preview_card::<S>(p, preset, name, card_width, on)
         }),
     ))
 }
@@ -1591,27 +1598,35 @@ fn background_section<S: HasViewState>(p: &Palette, v: &PiluzViewState) -> El {
             .w_full()
             .gap(6.0)
             .child(
-                text(strength_label)
-                    .key("label")
-                    .font(SMALL)
-                    .color(p.text_muted)
+                row()
+                    .key("row")
                     .w_full()
-                    .wrap(),
-            )
-            .child(choices("background-strengths", strength_label).children(
-                BackgroundStrength::ALL.map(|strength| {
-                    let on = cur_strength == strength;
-                    choice(
-                        p,
-                        background_strength_key(strength).to_owned(),
-                        background_strength_name(tr, strength),
-                        on,
+                    .flex_wrap()
+                    .gap(8.0)
+                    .center_y()
+                    .child(
+                        text(strength_label)
+                            .key("label")
+                            .font(SMALL)
+                            .color(p.text_muted),
                     )
-                    .on_press(move |s: &mut S| {
-                        s.view_state_mut().choose_background_strength(strength);
-                    })
-                }),
-            ))
+                    .child(
+                        inline_choices("background-strengths", strength_label).children(
+                            BackgroundStrength::ALL.map(|strength| {
+                                let on = cur_strength == strength;
+                                choice(
+                                    p,
+                                    background_strength_key(strength).to_owned(),
+                                    background_strength_name(tr, strength),
+                                    on,
+                                )
+                                .on_press(move |s: &mut S| {
+                                    s.view_state_mut().choose_background_strength(strength);
+                                })
+                            }),
+                        ),
+                    ),
+            )
             .child(
                 text(t!(tr, "settings.background_hint"))
                     .key("hint")
@@ -1675,36 +1690,37 @@ fn font_size_section<S: HasViewState>(p: &Palette, v: &PiluzViewState) -> El {
                         .choose_font_size(current.saturating_add(FONT_SIZE_STEP));
                 }),
         );
-    let presets = choices("font-size-presets", label).children(FONT_SIZE_PRESETS.map(|pct| {
-        let on = current == pct;
-        let name = if pct == FONT_SIZE_DEFAULT {
-            t!(tr, "settings.font_size_default").to_owned()
-        } else {
-            format!("{pct}%")
-        };
-        el().key(format!("font-size-{pct}"))
-            .role("radio")
-            .label(name.clone())
-            .checked(on)
-            .h(26.0)
-            .max_w_full()
-            .px(10.0)
-            .radius(13.0)
-            .center()
-            .fill(if on { p.accent.alpha(0.2) } else { p.raised })
-            .hover(p.hairline)
-            .on_press(move |s: &mut S| s.view_state_mut().choose_font_size(pct))
-            .child(
-                text(name)
-                    .key("name")
-                    .font(SMALL)
-                    .color(p.text)
-                    .min_w(0.0)
-                    .max_w_full()
-                    .truncate()
-                    .a11y_hidden(),
-            )
-    }));
+    let presets =
+        inline_choices("font-size-presets", label).children(FONT_SIZE_PRESETS.map(|pct| {
+            let on = current == pct;
+            let name = if pct == FONT_SIZE_DEFAULT {
+                t!(tr, "settings.font_size_default").to_owned()
+            } else {
+                format!("{pct}%")
+            };
+            el().key(format!("font-size-{pct}"))
+                .role("radio")
+                .label(name.clone())
+                .checked(on)
+                .h(26.0)
+                .max_w_full()
+                .px(10.0)
+                .radius(13.0)
+                .center()
+                .fill(if on { p.accent.alpha(0.2) } else { p.raised })
+                .hover(p.hairline)
+                .on_press(move |s: &mut S| s.view_state_mut().choose_font_size(pct))
+                .child(
+                    text(name)
+                        .key("name")
+                        .font(SMALL)
+                        .color(p.text)
+                        .min_w(0.0)
+                        .max_w_full()
+                        .truncate()
+                        .a11y_hidden(),
+                )
+        }));
     section(p, "settings-font-size", label).child(
         row()
             .key("font-size-row")
@@ -1995,7 +2011,7 @@ fn section_tabs<S: HasViewState>(p: &Palette, v: &PiluzViewState) -> El {
         .focus_group()
 }
 
-const SECTION_TABS_WIDTH: f32 = 168.0;
+const SECTION_TABS_WIDTH: f32 = 156.0;
 
 /// The open dialog over the window, or nothing.
 pub(crate) fn settings_dialog<S: HasViewState>(
@@ -2045,25 +2061,26 @@ pub(crate) fn settings_dialog<S: HasViewState>(
         .min_h(0.0)
         .min_w(0.0)
         .grow(1.0)
-        .gap(16.0)
+        .gap(14.0)
         .scroll(ScrollSpec::default())
         .child(
             col()
                 .key(shown.panel_key())
                 .w_full()
                 .shrink_by(0.0)
-                .gap(16.0)
+                .gap(14.0)
                 .children(groups),
         );
     let (parts, body) = if v.narrow_window {
-        (col().gap(12.0), body.w_full())
+        (col().gap(10.0), body.w_full())
     } else {
-        (row().gap(20.0), body.h_full())
+        (row().gap(16.0), body.h_full())
     };
     let size = v.settings_size_in(window);
     Some(
         modal_backdrop(p, "settings-backdrop").child(
-            modal_card(p, "settings", title, 12.0, close, layer_key::<S>)
+            modal_card(p, "settings", title, 10.0, close, layer_key::<S>)
+                .padding(16.0)
                 .w_full()
                 .max_w(size.0)
                 .h(size.1)

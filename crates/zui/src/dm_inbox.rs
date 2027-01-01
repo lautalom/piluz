@@ -642,6 +642,30 @@ pub(crate) fn avatar_circle(
     presence: Option<PresenceStatus>,
     surface: Color,
 ) -> El {
+    avatar_circle_styled(
+        p,
+        pixels,
+        initials,
+        seed,
+        size,
+        BODY_STRONG,
+        presence,
+        surface,
+    )
+}
+
+/// [`avatar_circle`] with an explicit [`rune::TextStyle`] for the fallback initials.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn avatar_circle_styled(
+    p: &Palette,
+    pixels: Option<&Pixels>,
+    initials: &str,
+    seed: u64,
+    size: f32,
+    initials_font: rune::TextStyle,
+    presence: Option<PresenceStatus>,
+    surface: Color,
+) -> El {
     let radius = size / 2.0;
     let face = match pixels {
         Some(pixels) => el()
@@ -666,7 +690,7 @@ pub(crate) fn avatar_circle(
                 .child(
                     text(initials.to_owned())
                         .key("initials")
-                        .font(BODY_STRONG)
+                        .font(initials_font)
                         .color(p.avatar_text)
                         .a11y_hidden(),
                 )
