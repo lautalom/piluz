@@ -22,7 +22,7 @@ zeroize.workspace = true
 rune-dbus.workspace = true
 
 [dev-dependencies]
-rune-update = { git = "https://github.com/anomalyco/rune", rev = "f4a5ac0210ff6053784247cb00e2e0fb8a9e2c93", default-features = false, features = ["runtime", "ed25519", "tar-zst", "delta", "manifest-sign"] }
+rune-update = { git = "https://github.com/anomalyco/rune", rev = "f89a243c4c26616d73d5c2773ac441ced71c4ae3", default-features = false, features = ["runtime", "ed25519", "tar-zst", "delta", "manifest-sign"] }
 tempfile.workspace = true
 
 # The test binary also runs as the update helper, which needs `--apply-update` as its first
