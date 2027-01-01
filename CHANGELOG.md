@@ -4,6 +4,13 @@ Changes to Piluz are listed here. The format follows [Keep a Changelog](https://
 
 ## [Unreleased]
 
+## [0.18.1] - 2027-01-01
+
+### Fixed
+
+- Kept the update download/preparation pill at a fixed minimum width (`240px`) so percentage updates no longer shift adjacent status bar buttons across supported locales.
+- Made message row hover fill and action-row visibility transitions instant to avoid the brief 1 px vertical text shift caused by Rune's scroll rounding phase switching during hover fades.
+
 ## [0.18.0] - 2027-01-01
 
 ### Added
