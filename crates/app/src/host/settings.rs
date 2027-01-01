@@ -70,6 +70,8 @@ pub(super) fn load(data_dir: &Path) -> AppSettings {
             );
         }
     }
+    settings.prefs.download_dir =
+        UserPreferences::normalized_download_dir(settings.prefs.download_dir.take());
     settings
 }
 
@@ -85,8 +87,17 @@ impl AppHost {
 
     /// Copies the settings into the view. The labels the projection builds follow with it.
     pub(super) fn apply_settings(&mut self) {
+        self.view.shared.default_download_dir = zplatform::default_downloads_dir()
+            .ok()
+            .map(|p| p.to_string_lossy().into_owned());
         self.view
             .apply_preferences(&self.settings.prefs, &self.system_languages);
+    }
+
+    /// Returns the effective download directory, falling back to the OS Downloads folder.
+    #[allow(dead_code)]
+    pub(crate) fn download_dir(&self) -> Result<std::path::PathBuf, zplatform::PlatformError> {
+        zplatform::resolve_download_dir(self.settings.prefs.download_dir.as_deref())
     }
 
     /// Applies settings changes drained from the view and saves them.
@@ -177,6 +188,10 @@ mod tests {
             &mut first,
             SettingsChange::BackgroundStrength(zmodel::BackgroundStrength::Vivid),
         );
+        change(
+            &mut first,
+            SettingsChange::DownloadDir(Some("/tmp/piluz-dl".to_owned())),
+        );
         assert_eq!(
             AppSettings::load(dir.path())?,
             AppSettings {
@@ -192,6 +207,7 @@ mod tests {
                     theme_preset: zmodel::ThemePreset::Ocean,
                     background: zmodel::BackgroundStyle::Mesh,
                     background_strength: zmodel::BackgroundStrength::Vivid,
+                    download_dir: Some("/tmp/piluz-dl".to_owned()),
                     ..UserPreferences::default()
                 },
                 ..AppSettings::default()
@@ -214,6 +230,7 @@ mod tests {
                 theme_preset: zmodel::ThemePreset::Ocean,
                 background: zmodel::BackgroundStyle::Mesh,
                 background_strength: zmodel::BackgroundStrength::Vivid,
+                download_dir: Some("/tmp/piluz-dl".to_owned()),
                 ..UserPreferences::default()
             }
         );
@@ -434,6 +451,32 @@ mod tests {
             log.contains("setting=\"edit_enter_adds_line\" value=1 used=\"false\""),
             "{log}"
         );
+        Ok(())
+    }
+
+    #[test]
+    fn download_dir_resolves_configured_or_falls_back_to_os_default()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let dir = tempfile::tempdir()?;
+        let custom = dir.path().join("custom-downloads");
+        fs::create_dir(&custom)?;
+        let custom_str = custom.to_string_lossy().into_owned();
+
+        let mut h = host(dir.path());
+        let os_default = zplatform::default_downloads_dir()?;
+        assert_eq!(h.download_dir()?, os_default);
+
+        change(&mut h, SettingsChange::DownloadDir(Some(custom_str)));
+        assert_eq!(h.download_dir()?, custom);
+
+        change(
+            &mut h,
+            SettingsChange::DownloadDir(Some(dir.path().join("missing").to_string_lossy().into())),
+        );
+        assert_eq!(h.download_dir()?, os_default);
+
+        change(&mut h, SettingsChange::DownloadDir(None));
+        assert_eq!(h.download_dir()?, os_default);
         Ok(())
     }
 }

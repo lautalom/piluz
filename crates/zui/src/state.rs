@@ -902,6 +902,8 @@ impl fmt::Debug for ZulipSchemeView {
 #[derive(Clone)]
 pub struct SharedWindowState {
     pub prefs: UserPreferences,
+    /// Resolved OS default download directory, shown when `prefs.download_dir` is `None`.
+    pub default_download_dir: Option<String>,
     /// The resolved catalog locale the views draw in, `"en"` by default.
     pub locale: String,
     /// Decoded Organization logos, kept outside [`MEDIA_BYTE_CAP`] and across inactive Accounts.
@@ -931,6 +933,7 @@ impl Default for SharedWindowState {
     fn default() -> Self {
         Self {
             prefs: UserPreferences::default(),
+            default_download_dir: None,
             locale: DEFAULT_LOCALE.to_owned(),
             org_icons: BTreeMap::new(),
             custom_background: None,
@@ -952,6 +955,10 @@ impl fmt::Debug for SharedWindowState {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         let mut s = f.debug_struct("SharedWindowState");
         s.field("prefs", &self.prefs)
+            .field(
+                "has_default_download_dir",
+                &self.default_download_dir.is_some(),
+            )
             .field("locale", &self.locale)
             .field("org_icons", &self.org_icons.len())
             .field("has_custom_background", &self.custom_background.is_some())

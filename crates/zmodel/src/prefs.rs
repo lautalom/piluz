@@ -191,6 +191,8 @@ pub struct UserPreferences {
     pub compact_topic_name_width: Option<u16>,
     pub update_mode: UpdateMode,
     pub update_frequency: UpdateFrequency,
+    /// Custom directory where downloaded files are saved. `None` uses the OS Downloads folder.
+    pub download_dir: Option<String>,
 }
 
 impl UserPreferences {
@@ -226,5 +228,10 @@ impl UserPreferences {
         family
             .map(|s| s.trim().to_owned())
             .filter(|s| !s.is_empty())
+    }
+
+    /// Normalizes a chosen download directory path (`None` when blank).
+    pub fn normalized_download_dir(dir: Option<String>) -> Option<String> {
+        dir.map(|s| s.trim().to_owned()).filter(|s| !s.is_empty())
     }
 }

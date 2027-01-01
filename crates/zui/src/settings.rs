@@ -64,6 +64,8 @@ pub enum SettingsChange {
     /// Whether Piluz looks for releases by itself.
     AutomaticUpdates(bool),
     UpdateFrequency(UpdateFrequency),
+    /// Custom directory where downloaded files are saved, or `None` for the OS default.
+    DownloadDir(Option<String>),
 }
 
 impl SettingsChange {
@@ -91,6 +93,9 @@ impl SettingsChange {
                 };
             }
             Self::UpdateFrequency(frequency) => prefs.update_frequency = *frequency,
+            Self::DownloadDir(dir) => {
+                prefs.download_dir = UserPreferences::normalized_download_dir(dir.clone());
+            }
         }
     }
 }
@@ -274,6 +279,14 @@ impl PiluzViewState {
             return;
         }
         self.queue_setting(SettingsChange::BackgroundStrength(strength));
+    }
+
+    pub(crate) fn set_download_dir(&mut self, dir: Option<String>) {
+        let choice = UserPreferences::normalized_download_dir(dir);
+        if choice == self.shared.prefs.download_dir {
+            return;
+        }
+        self.queue_setting(SettingsChange::DownloadDir(choice));
     }
 }
 
@@ -851,6 +864,78 @@ fn editing<S: HasViewState>(p: &Palette, v: &PiluzViewState) -> El {
                 .w_full()
                 .px(8.0)
                 .wrap(),
+        )
+}
+
+fn choose_download_dir<S: HasViewState>(s: &mut S, tx: &mut Tx) {
+    let v = s.view_state_mut();
+    if v.composer.file_dialog_open {
+        return;
+    }
+    let tr = v.tr();
+    let directory = v
+        .shared
+        .prefs
+        .download_dir
+        .as_deref()
+        .or(v.shared.default_download_dir.as_deref())
+        .map(std::path::PathBuf::from);
+    let options = FileDialogOptions {
+        title: t!(tr, "settings.download_dir_choose").to_owned(),
+        directory,
+        ..FileDialogOptions::default()
+    };
+    v.composer.file_dialog_open = true;
+    tx.open_folder(options, move |s: &mut S, result, _: &mut Tx| {
+        let v = s.view_state_mut();
+        v.composer.file_dialog_open = false;
+        if let Ok(Some(path)) = result {
+            v.set_download_dir(Some(path.to_string_lossy().into_owned()));
+        }
+    });
+}
+
+fn downloads<S: HasViewState>(p: &Palette, v: &PiluzViewState) -> El {
+    let tr = v.tr();
+    let custom = v.shared.prefs.download_dir.as_deref();
+    let shown_path = custom
+        .or(v.shared.default_download_dir.as_deref())
+        .unwrap_or_else(|| t!(tr, "settings.download_dir_default"));
+    let choose_label = t!(tr, "settings.download_dir_choose");
+    let reset_label = t!(tr, "settings.download_dir_reset");
+    section(p, "settings-downloads", t!(tr, "settings.downloads"))
+        .child(
+            text(shown_path.to_owned())
+                .key("download-dir-path")
+                .role("status")
+                .font(SMALL)
+                .color(if custom.is_some() {
+                    p.text
+                } else {
+                    p.text_muted
+                })
+                .w_full()
+                .px(8.0)
+                .wrap_anywhere(),
+        )
+        .child(
+            row()
+                .key("download-dir-actions")
+                .w_full()
+                .flex_wrap()
+                .gap(8.0)
+                .center_y()
+                .child(
+                    small_button(p, "download-dir-choose", choose_label, choose_label, false)
+                        .on_press(choose_download_dir::<S>),
+                )
+                .children(custom.is_some().then(|| {
+                    small_button(p, "download-dir-reset", reset_label, reset_label, false).on_press(
+                        |s: &mut S| {
+                            s.view_state_mut().set_download_dir(None);
+                        },
+                    )
+                })),
         )
 }
 
@@ -1740,7 +1825,7 @@ pub(crate) fn settings_dialog<S: HasViewState>(p: &Palette, v: &PiluzViewState) 
             .active_account()
             .map(|_| reading::<S>(p, v, tr))
             .into_iter()
-            .chain([editing::<S>(p, v)])
+            .chain([editing::<S>(p, v), downloads::<S>(p, v)])
             .collect(),
         SettingsSection::Notifications => vec![notifications::<S>(p, v)],
         SettingsSection::Appearance => vec![

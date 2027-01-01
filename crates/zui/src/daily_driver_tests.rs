@@ -1007,11 +1007,70 @@ fn every_part_of_settings_works() {
     let mut rt = sized(v, SHORT);
     assert!(has(&rt, "settings-allow-links"));
     click(&mut rt, "settings-tab-messages");
-    assert!(!has(&rt, "settings-auto-mark") && has(&rt, "settings-edit-newline"));
+    assert!(
+        !has(&rt, "settings-auto-mark")
+            && has(&rt, "settings-edit-newline")
+            && has(&rt, "settings-downloads")
+    );
     click(&mut rt, "settings-tab-notifications");
     assert!(has(&rt, "settings-mute"));
     click(&mut rt, "settings-tab-language");
     assert!(has(&rt, "language-en"));
+}
+
+#[test]
+fn download_directory_setting_updates_and_resets() {
+    let mut v = PiluzViewState::default();
+    v.shared.default_download_dir = Some("/home/user/Downloads".to_owned());
+    v.open_settings();
+    let mut rt = sized(v, TALL);
+    click(&mut rt, "settings-tab-messages");
+    assert!(has(&rt, "download-dir-choose"));
+    assert!(!has(&rt, "download-dir-reset"));
+    assert_eq!(
+        element(&rt, "download-dir-path").text.as_deref(),
+        Some("/home/user/Downloads")
+    );
+
+    click(&mut rt, "download-dir-choose");
+    settle(&mut rt);
+    assert!(rt.file_dialog().is_some());
+    assert!(
+        rt.resolve_file_dialog(Some(std::path::PathBuf::from("/tmp/piluz-downloads")))
+            .is_ok()
+    );
+    settle(&mut rt);
+
+    assert_eq!(
+        rt.state.shared.prefs.download_dir.as_deref(),
+        Some("/tmp/piluz-downloads")
+    );
+    assert!(has(&rt, "download-dir-reset"));
+    assert_eq!(
+        element(&rt, "download-dir-path").text.as_deref(),
+        Some("/tmp/piluz-downloads")
+    );
+    assert_eq!(
+        crate::intent::test_support::settings_changes(&rt.state),
+        [SettingsChange::DownloadDir(Some(
+            "/tmp/piluz-downloads".to_owned()
+        ))]
+    );
+
+    click(&mut rt, "download-dir-reset");
+    assert_eq!(rt.state.shared.prefs.download_dir, None);
+    assert!(!has(&rt, "download-dir-reset"));
+    assert_eq!(
+        element(&rt, "download-dir-path").text.as_deref(),
+        Some("/home/user/Downloads")
+    );
+    assert_eq!(
+        crate::intent::test_support::settings_changes(&rt.state),
+        [
+            SettingsChange::DownloadDir(Some("/tmp/piluz-downloads".to_owned())),
+            SettingsChange::DownloadDir(None),
+        ]
+    );
 }
 
 #[test]
