@@ -273,6 +273,44 @@ fn what_the_user_is_writing_outlives_events_and_failures() {
 }
 
 #[test]
+fn a_draft_is_compared_with_the_status_the_server_has_now() {
+    let mut app = app_with(|a| a.own_status = status("lunch", None));
+    let mut rt = window(&app);
+    click(&mut rt, TRIGGER);
+    click(&mut rt, "/status-emoji");
+    let pizza = status("", Some(("pizza", "1f355"))).emoji;
+    rt.update(|s, _| {
+        s.status_editor.text = TextEdit::new("my draft");
+        s.status_editor.emoji = pizza.clone();
+    });
+    app.accounts[0].own_status = status("from my phone", None);
+    sync(&mut rt, &app);
+    let editor = &rt.state.status_editor;
+    assert_eq!(editor.text.text, "my draft");
+    assert_eq!(editor.emoji, pizza);
+    assert!(editor.picker.is_some(), "the picker stays open");
+
+    // What the server had when the user began is a change by now, and what it has now is none.
+    for (text, same) in [("lunch", false), ("from my phone", true)] {
+        rt.update(|s, _| {
+            s.status_editor.text = TextEdit::new(text);
+            s.status_editor.emoji = None;
+        });
+        settle(&mut rt);
+        assert_eq!(element(&rt, "/status-save").disabled, same, "{text}");
+    }
+
+    // Clearing it, which may fail, goes back to what the server has.
+    rt.update(|s, _| {
+        s.status_editor.text = TextEdit::new("my draft");
+        s.status_editor.picker = None;
+    });
+    settle(&mut rt);
+    click(&mut rt, "/status-clear");
+    assert_eq!(rt.state.status_editor.text.text, "from my phone");
+}
+
+#[test]
 fn a_draft_is_dropped_on_closing_and_on_switching_organization() {
     let mut app = app_with(|a| a.own_status = status("lunch", None));
     let mut rt = window(&app);

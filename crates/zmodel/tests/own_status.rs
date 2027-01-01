@@ -181,6 +181,56 @@ fn an_event_is_newer_than_the_answer_it_overtakes() -> TestResult {
     Ok(())
 }
 
+/// The server took the change, then the answer to the request was lost.
+#[test]
+fn a_late_failure_changes_nothing_once_the_server_named_the_value() -> TestResult {
+    for registers in [false, true] {
+        let mut client = Client::new(json!({}))?;
+        client.act(UiAction::SetStatus(status("mine")));
+        client.act(UiAction::SetPresenceEnabled(false));
+        if registers {
+            client.register(json!({"9": {"status_text": "mine"}}))?;
+        } else {
+            client.event(json!({"type": "user_status", "user_id": ME, "status_text": "mine"}));
+            client.event(json!({
+                "type": "user_settings", "op": "update", "property": "presence_enabled",
+                "value": false
+            }));
+        }
+        client.status_answer(status("mine"), Err(refused()));
+        client.answer(AccountResponse::PresenceEnabledUpdated {
+            enabled: false,
+            result: Err(refused()),
+        });
+        let what = format!("registers={registers}");
+        assert_eq!(
+            client.own(),
+            (status("mine"), OwnUpdateState::Idle),
+            "{what}"
+        );
+        assert_eq!(
+            client.presence(),
+            (registers, OwnUpdateState::Idle),
+            "{what}"
+        );
+    }
+    Ok(())
+}
+
+#[test]
+fn presence_stays_as_it_is_where_the_organization_disabled_it() -> TestResult {
+    let mut client = Client::new(json!({}))?;
+    client.0.acct_mut().presence_disabled = true;
+    assert!(client.act(UiAction::SetPresenceEnabled(false)).is_empty());
+    assert_eq!(client.presence(), (true, OwnUpdateState::Idle));
+    // A status is not presence.
+    assert_eq!(client.act(UiAction::SetStatus(status("lunch"))).len(), 1);
+
+    client.0.acct_mut().presence_disabled = false;
+    assert_eq!(client.act(UiAction::SetPresenceEnabled(false)).len(), 1);
+    Ok(())
+}
+
 #[test]
 fn a_status_over_the_limit_is_not_sent() -> TestResult {
     let mut client = Client::new(json!({}))?;

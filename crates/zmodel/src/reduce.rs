@@ -130,7 +130,7 @@ pub enum UiAction {
     /// same cases as [`UiAction::UploadAvatar`].
     ResetAvatar,
     /// Show others when the user of the active Account is online, or appear offline to them. Ignored
-    /// while another such change is under way.
+    /// while another such change is under way, and where the Organization disabled presence.
     SetPresenceEnabled(bool),
     /// Replace the status of the user of the active Account. An empty one clears it. Whitespace
     /// around the text is dropped. Ignored when the text is over [`zapi::MAX_STATUS_TEXT_CHARS`] and
@@ -4403,7 +4403,8 @@ fn ui_action(state: &mut AppState, action: UiAction, fx: &mut Vec<Effect>) {
             }
         }
         UiAction::SetPresenceEnabled(enabled) => {
-            if enabled != acct.user_presence_enabled
+            if !acct.presence_disabled
+                && enabled != acct.user_presence_enabled
                 && begin_own_update(acct.connection, &mut acct.presence_update, enabled)
             {
                 fx.push(Effect::Request {

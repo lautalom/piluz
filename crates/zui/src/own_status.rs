@@ -43,7 +43,7 @@ pub struct StatusEditor {
     pub(crate) emoji: Option<StatusEmoji>,
     /// The search of the emoji picker, while that is open.
     pub(crate) picker: Option<TextEdit>,
-    /// The user's status that editing started from.
+    /// The user's status as the server last named it.
     base: UserStatus,
 }
 
@@ -157,7 +157,10 @@ impl PiluzViewState {
             && before.is_some_and(|p| matches!(p.status_update, OwnUpdateState::Updating(_)));
         let editor = &self.status_editor;
         let keep = before.is_some() && !saved && (editor.is_edited() || editor.base == next.status);
-        if !keep {
+        if keep {
+            // Save compares with what the server has now, and Clear goes back to it.
+            self.status_editor.base = next.status.clone();
+        } else {
             self.status_editor = StatusEditor::of(&next.status);
         }
     }

@@ -520,8 +520,9 @@ pub enum OwnUpdateError {
 }
 
 impl<T: PartialEq> OwnUpdateState<T> {
-    /// Applies the answer to the request for `asked` to `value`. An `Ok` changes nothing when the
-    /// server has named the value since, which is newer than the request.
+    /// Applies the answer to the request for `asked` to `value`. It changes nothing when the
+    /// server has named the value since: that is newer than the request, even one whose answer was
+    /// lost.
     pub(crate) fn finish(&mut self, value: &mut T, asked: T, result: Result<(), OwnUpdateError>) {
         let waiting = matches!(self, Self::Updating(v) if *v == asked);
         match result {
@@ -529,9 +530,7 @@ impl<T: PartialEq> OwnUpdateState<T> {
                 *value = asked;
                 *self = Self::Idle;
             }
-            Err(error) if waiting || !matches!(self, Self::Updating(_)) => {
-                *self = Self::Failed(error);
-            }
+            Err(error) if waiting => *self = Self::Failed(error),
             Ok(()) | Err(_) => {}
         }
     }

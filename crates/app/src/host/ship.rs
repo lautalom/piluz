@@ -7,7 +7,7 @@ use std::time::Instant;
 
 use url::Url;
 use zapi::{ZulipClient, is_zulip_sso_callback};
-use zmodel::{AvatarUpdateState, UploadState};
+use zmodel::{AvatarUpdateState, OwnUpdateState, UploadState};
 use zplatform::{PlatformError, UpdateInfo, Updater, UrlSchemeConsentStore};
 use zui::{HostIntent, SsoIntent, UpdateIntent, UpdateProgress, UrlSchemeAction};
 
@@ -332,7 +332,8 @@ impl AppHost {
     }
 
     /// Whether a restart now would lose something the user is in the middle of. Drafts are saved,
-    /// but an edit of a sent message, a message or a file on its way, and a sign-in are not.
+    /// but an edit of a sent message, a message or a file on its way, a change of the
+    /// profile picture, presence or status, and a sign-in are not.
     fn has_unfinished_work(&self) -> bool {
         self.view.login.open
             || self.sso.is_pending()
@@ -343,6 +344,8 @@ impl AppHost {
                     || a.send_state.is_sending()
                     || a.upload_state == UploadState::Uploading
                     || a.avatar_update_state == AvatarUpdateState::Updating
+                    || matches!(a.presence_update, OwnUpdateState::Updating(_))
+                    || matches!(a.status_update, OwnUpdateState::Updating(_))
             })
     }
 
@@ -433,7 +436,7 @@ mod tests {
     use std::sync::Mutex;
     use std::time::Duration;
 
-    use zmodel::{AccountId, AccountState};
+    use zmodel::{AccountId, AccountState, OwnUpdateError, UserStatus};
     use zplatform::MemoryUpdater;
     use zstore::{AppSettings, UpdateFrequency, UpdateMode};
     use zui::{SettingsChange, UpdateCheck, UpdateInstall};
@@ -474,6 +477,29 @@ mod tests {
             assert!(Instant::now() < deadline, "{what}: timed out");
             std::thread::sleep(Duration::from_millis(1));
         }
+    }
+
+    #[test]
+    fn a_restart_waits_for_changes_of_presence_and_status() -> Result<(), Box<dyn std::error::Error>>
+    {
+        let (mut host, _updater, _data) = update_host(AppSettings::default())?;
+        let mut acct = AccountState::new(AccountId("a".to_owned()), "https://chat.example.com");
+        host.view.login.open = false;
+        assert!(!host.has_unfinished_work(), "nothing is under way");
+
+        acct.presence_update = OwnUpdateState::Updating(false);
+        host.app_state.accounts = vec![acct];
+        assert!(host.has_unfinished_work(), "presence");
+
+        let refused = OwnUpdateError::Request("HTTP 500".to_owned());
+        let acct = &mut host.app_state.accounts[0];
+        acct.presence_update = OwnUpdateState::Failed(refused);
+        acct.status_update = OwnUpdateState::Updating(UserStatus::default());
+        assert!(host.has_unfinished_work(), "status");
+
+        host.app_state.accounts[0].status_update = OwnUpdateState::Idle;
+        assert!(!host.has_unfinished_work());
+        Ok(())
     }
 
     /// Verifies that settings changes flow from the UI through `UpdateController` to the

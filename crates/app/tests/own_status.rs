@@ -56,8 +56,12 @@ impl Bench {
             me,
             _rt: rt,
         };
-        bench.wait("the first sync", |a| {
-            a.connection == ConnectionState::Connected
+        // The sign-in registers too. The registration that follows would end the wait for the
+        // first change, and with it the report of a refusal.
+        bench.wait_for("the supervisor's queue", |host| {
+            host.app_state.active().is_some_and(|a| {
+                a.connection == ConnectionState::Connected && host.last_queue_id(&a.id).is_some()
+            })
         })?;
         Ok(bench)
     }
@@ -76,12 +80,16 @@ impl Bench {
 
     /// Polls until the active Account is `done`.
     fn wait(&mut self, what: &str, done: impl Fn(&AccountState) -> bool) -> TestResult {
+        self.wait_for(what, |host| host.app_state.active().is_some_and(&done))
+    }
+
+    fn wait_for(&mut self, what: &str, done: impl Fn(&AppHost) -> bool) -> TestResult {
         let deadline = Instant::now() + Duration::from_secs(30);
         loop {
             self.ui.update(|host, _| {
                 host.poll_once();
             });
-            if self.ui.state.app_state.active().is_some_and(&done) {
+            if done(&self.ui.state) {
                 self.draw();
                 return Ok(());
             }
