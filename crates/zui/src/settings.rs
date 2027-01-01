@@ -21,6 +21,7 @@ use crate::menu::{focus_step, menu_step, menu_text_item};
 use crate::overlay::SettingsMenu;
 use crate::own_status::own_status_sections;
 use crate::profile::picture;
+use crate::settings_resize::{DIALOG_MAX_HEIGHT_FRACTION, resize_handles};
 use crate::shortcuts::{handle_global_chord, layer_key, settings_chord};
 use crate::state::{
     FONT_SIZE_DEFAULT, FONT_SIZE_MAX, FONT_SIZE_MIN, FONT_SIZE_STEP, HasViewState, PiluzViewState,
@@ -1716,11 +1717,13 @@ fn section_tabs<S: HasViewState>(p: &Palette, v: &PiluzViewState) -> El {
 }
 
 const SECTION_TABS_WIDTH: f32 = 168.0;
-const DIALOG_WIDTH: f32 = 660.0;
-const DIALOG_HEIGHT_FOR_EVERY_SECTION: f32 = 500.0;
 
 /// The open dialog over the window, or nothing.
-pub(crate) fn settings_dialog<S: HasViewState>(p: &Palette, v: &PiluzViewState) -> Option<El> {
+pub(crate) fn settings_dialog<S: HasViewState>(
+    p: &Palette,
+    v: &PiluzViewState,
+    window: (f32, f32),
+) -> Option<El> {
     let shown = v.settings_overlay()?.section;
     let tr = v.tr();
     let title = t!(tr, "settings.title");
@@ -1776,13 +1779,14 @@ pub(crate) fn settings_dialog<S: HasViewState>(p: &Palette, v: &PiluzViewState) 
     } else {
         (row().gap(20.0), body.h_full())
     };
+    let size = v.settings_size_in(window);
     Some(
         modal_backdrop(p, "settings-backdrop").child(
             modal_card(p, "settings", title, 12.0, close, layer_key::<S>)
                 .w_full()
-                .max_w(DIALOG_WIDTH)
-                .h(DIALOG_HEIGHT_FOR_EVERY_SECTION)
-                .max_h_frac(0.92)
+                .max_w(size.0)
+                .h(size.1)
+                .max_h_frac(DIALOG_MAX_HEIGHT_FRACTION)
                 .child(dialog_header(
                     p,
                     title,
@@ -1798,7 +1802,8 @@ pub(crate) fn settings_dialog<S: HasViewState>(p: &Palette, v: &PiluzViewState) 
                         .min_h(0.0)
                         .child(section_tabs::<S>(p, v))
                         .child(body),
-                ),
+                )
+                .children(resize_handles::<S>(p, v, size, window)),
         ),
     )
 }

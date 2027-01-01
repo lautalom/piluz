@@ -109,7 +109,7 @@ pub fn view<S: HasViewState>(state: &S, cx: &mut Cx<S>) -> El {
     let picker = dm_picker::dm_picker::<S>(&p, v);
     let forward = forward_dialog::<S>(&p, v);
     let browser = channel_browser::<S>(&p, v);
-    let settings = settings_dialog::<S>(&p, v);
+    let settings = settings_dialog::<S>(&p, v, cx.window_size());
     let settings_menu = frequency_menu::<S>(&p, v);
     let fonts_menu = font_family_menu::<S>(&p, v);
     let mcp_hover = crate::mcp_status::mcp_hover_overlay(&p, v);

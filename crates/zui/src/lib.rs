@@ -48,6 +48,9 @@ mod render_doc;
 #[cfg(test)]
 mod review_fix_tests;
 mod settings;
+mod settings_resize;
+#[cfg(test)]
+mod settings_resize_tests;
 mod shortcuts;
 mod sso_icons;
 mod state;
