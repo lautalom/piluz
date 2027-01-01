@@ -4,6 +4,8 @@ Changes to Piluz are listed here. The format follows [Keep a Changelog](https://
 
 ## [Unreleased]
 
+## [0.18.0] - 2027-01-01
+
 ### Added
 
 - MCP status indicator in the bottom status bar showing connected `piluz --mcp` AI agents (from `initialize` `clientInfo` or stateless `2026-07-28` `_meta`), with hover and keyboard-focus details (name, version, connected time, last tool used) and a setup view (`Cmd/Ctrl+Shift+M` or click) with copyable commands using the running binary's path for Claude Code, Codex, opencode, Antigravity, and other stdio MCP clients.
