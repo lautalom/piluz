@@ -90,7 +90,7 @@ pub fn view<S: HasViewState>(state: &S, cx: &mut Cx<S>) -> El {
                 Some(ActiveView::Inbox { .. }) => {
                     dm_inbox::<S>(&p, v, main_width, sidebar_shown, touch)
                 }
-                _ => conversation::<S>(&p, v, main_width < COMPACT_HEADER, sidebar_shown, touch),
+                _ => conversation::<S>(&p, v, main_width, sidebar_shown, touch),
             })
     };
     let menu = (sidebar_shown && !v.login.open)
@@ -1795,13 +1795,16 @@ pub(crate) fn pane_overlays<S: HasViewState>(p: &Palette, v: &PiluzViewState) ->
 fn conversation<S: HasViewState>(
     p: &Palette,
     v: &PiluzViewState,
-    compact: bool,
+    main_width: f32,
     sidebar_shown: bool,
     touch: bool,
 ) -> El {
+    let compact = main_width < COMPACT_HEADER;
     let conv = &v.conversation;
     let body = match &v.active_view {
-        Some(ActiveView::Channel(id)) => channel_view::<S>(p, v, *id, list_time(v), touch),
+        Some(ActiveView::Channel(id)) => {
+            channel_view::<S>(p, v, *id, main_width, list_time(v), touch)
+        }
         Some(ActiveView::Unread) => unread_view::<S>(p, v),
         Some(ActiveView::Drafts) => drafts_view::<S>(p, v),
         _ if v.is_feed_view() && conv.messages.is_empty() => feed_empty(p, v),

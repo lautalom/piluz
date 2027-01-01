@@ -249,6 +249,7 @@
   "dm_picker.start": "Start conversation",
   "channel.topics": "Topics",
   "channel.compact": "Compact",
+  "channel.resize_compact_topics": "Resize topic name column",
   "channel.show_topics": "Show all topics in this channel",
   "channel.no_topics": "No topics yet",
   "channel.no_topics_body": "Start one with New topic.",

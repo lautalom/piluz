@@ -1778,6 +1778,104 @@ fn suggested_heading_has_resize_handle_when_multiple_dms_exist() {
 }
 
 #[test]
+fn suggested_resize_cursor_points_toward_allowed_directions() {
+    let mut app = demo_dm_inbox_app_state();
+    app.accounts[0].note_dm(dm(&[UserId(12)]), MessageId(201));
+    app.accounts[0].note_dm(dm(&[UserId(14)]), MessageId(202));
+    let mut rt = sized(view_of(&app), (1280.0, 960.0));
+    let total = rt
+        .state
+        .sidebar
+        .direct_messages
+        .iter()
+        .filter(|dm| !dm.archived)
+        .count();
+    assert!(
+        total > crate::DM_INBOX_PREVIEW,
+        "need room above and below default limit: {total}"
+    );
+
+    let hover_suggested = |rt: &mut Window| {
+        let [x, y, w, h] = element(rt, "dm-suggested-resize").rect;
+        rt.pointer_move(x + w / 2.0, y + h / 2.0);
+        crate::tests::frames(rt, 1);
+        rt.cursor()
+    };
+
+    // Default limit is in the middle: both up and down are allowed.
+    assert_eq!(hover_suggested(&mut rt), rune::Cursor::ResizeRow);
+
+    // At the top limit (1 DM): only dragging down is allowed.
+    rt.update(|v, _| {
+        v.dm_inbox_limit = 1;
+        v.refresh_dm_inbox();
+    });
+    settle(&mut rt);
+    assert_eq!(hover_suggested(&mut rt), rune::Cursor::ResizeS);
+
+    // At or past the bottom limit (all DMs): only dragging up is allowed, and Escape restores
+    // an oversized limit while dragging up one row moves immediately from `total`.
+    rt.update(|v, _| {
+        v.dm_inbox_limit = total + 25;
+        v.refresh_dm_inbox();
+    });
+    settle(&mut rt);
+    assert_eq!(hover_suggested(&mut rt), rune::Cursor::ResizeN);
+
+    let [x, y, w, h] = element(&rt, "dm-suggested-resize").rect;
+    let (cx, cy) = (x + w / 2.0, y + h / 2.0);
+    rt.pointer_down(cx, cy);
+    crate::tests::frames(&mut rt, 1);
+    rt.pointer_move(cx, cy - 60.0);
+    crate::tests::frames(&mut rt, 1);
+    press(&mut rt, rune::Key::Escape);
+    rt.pointer_up(cx, cy - 60.0);
+    settle(&mut rt);
+    assert_eq!(rt.state.dm_inbox_limit, total + 25);
+
+    crate::tests::frames(&mut rt, 120);
+    let [x, y, w, h] = element(&rt, "dm-suggested-resize").rect;
+    let (cx, cy) = (x + w / 2.0, y + h / 2.0);
+    rt.pointer_down(cx, cy);
+    crate::tests::frames(&mut rt, 1);
+    rt.pointer_move(cx, cy - 120.0);
+    crate::tests::frames(&mut rt, 1);
+    rt.pointer_move(cx, cy);
+    crate::tests::frames(&mut rt, 1);
+    rt.pointer_up(cx, cy);
+    settle(&mut rt);
+    assert_eq!(rt.state.dm_inbox_limit, total + 25);
+
+    crate::tests::frames(&mut rt, 120);
+    let [x, y, w, h] = element(&rt, "dm-suggested-resize").rect;
+    let (cx, cy) = (x + w / 2.0, y + h / 2.0);
+    rt.pointer_down(cx, cy);
+    crate::tests::frames(&mut rt, 1);
+    rt.pointer_move(cx, cy - 60.0);
+    crate::tests::frames(&mut rt, 1);
+    rt.pointer_up(cx, cy - 60.0);
+    settle(&mut rt);
+    assert_eq!(rt.state.dm_inbox_limit, total - 1);
+    assert_eq!(hover_suggested(&mut rt), rune::Cursor::ResizeRow);
+
+    // Dragging away from a normal limit and back to the start restores the starting limit.
+    crate::tests::frames(&mut rt, 120);
+    let start_limit = rt.state.dm_inbox_limit;
+    let [x, y, w, h] = element(&rt, "dm-suggested-resize").rect;
+    let (cx, cy) = (x + w / 2.0, y + h / 2.0);
+    rt.pointer_down(cx, cy);
+    crate::tests::frames(&mut rt, 1);
+    rt.pointer_move(cx, cy - 120.0);
+    crate::tests::frames(&mut rt, 1);
+    assert_eq!(rt.state.dm_inbox_limit, start_limit - 2);
+    rt.pointer_move(cx, cy);
+    crate::tests::frames(&mut rt, 1);
+    rt.pointer_up(cx, cy);
+    settle(&mut rt);
+    assert_eq!(rt.state.dm_inbox_limit, start_limit);
+}
+
+#[test]
 fn folding_a_scrolled_inbox_goes_back_to_the_newest() {
     let mut rt = sized(view_of(&a_hundred_dms()), SHORT);
     rt.click("dm-inbox-more");

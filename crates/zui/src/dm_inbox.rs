@@ -7,8 +7,8 @@ use std::borrow::Cow;
 use std::collections::{BTreeMap, HashSet};
 
 use rune::{
-    Align, Color, Cursor, Direction, Drag, El, GrowthSpec, Key, KeyEvent, Orientation, Phase,
-    Pixels, ScrollSpec, Side, SurfaceFit, TextEdit, TextStyle, Tx, col, el, row, text,
+    Align, Color, Direction, Drag, El, GrowthSpec, Key, KeyEvent, Orientation, Phase, Pixels,
+    ScrollSpec, Side, SurfaceFit, TextEdit, TextStyle, Tx, col, el, row, text,
 };
 use rune_i18n::{DateSkeleton, TimeZone};
 use zmodel::{
@@ -21,7 +21,7 @@ use crate::fold::SearchQuery;
 use crate::i18n::{Tr, t};
 use crate::menu::{focus_step, menu_step, menu_text_item};
 use crate::overlay::ActiveOverlay;
-use crate::pane_resize::dm_list_divider;
+use crate::pane_resize::{dm_list_divider, vertical_resize_cursor};
 use crate::shortcuts::{self, handle_global_chord};
 use crate::state::{
     DM_INBOX_PAGE, DM_INBOX_PEOPLE_CAP, DM_INBOX_PREVIEW, DM_INBOX_RECENT_AVATAR_CAP, DmRow,
@@ -1073,7 +1073,7 @@ fn list_item<S: HasViewState>(s: &S, p: Palette, i: usize, now_secs: i64) -> El 
                 && !v.dm_inbox_archived_only
                 && v.dm_inbox_search.text.trim().is_empty()
                 && total_dms > 1;
-            let limit = v.dm_inbox_limit;
+            let effective_limit = v.dm_inbox_limit.clamp(1, total_dms.max(1));
             let handle = resizable.then(|| {
                 let resize_label = t!(tr, "dm_inbox.resize_suggested");
                 el().key("dm-suggested-resize")
@@ -1081,12 +1081,19 @@ fn list_item<S: HasViewState>(s: &S, p: Palette, i: usize, now_secs: i64) -> El 
                     .orientation(Orientation::Horizontal)
                     .label(resize_label)
                     .help(resize_label)
-                    .range_value(limit as f64, 1.0, total_dms as f64)
+                    .range_value(effective_limit as f64, 1.0, total_dms as f64)
                     .pin(Some(0.0), Some(0.0), Some(0.0), Some(0.0))
-                    .cursor(Cursor::ResizeRow)
+                    .cursor(vertical_resize_cursor(effective_limit, 1, total_dms))
                     .focusable(false)
                     .on_drag(move |s: &mut S, d: &mut Drag, _tx| {
                         let v = s.view_state_mut();
+                        let max_dms = v
+                            .sidebar
+                            .direct_messages
+                            .iter()
+                            .filter(|dm| !dm.archived)
+                            .count()
+                            .max(1);
                         if d.phase == Phase::Down {
                             d.data = v.dm_inbox_limit as f32;
                             return;
@@ -1096,20 +1103,21 @@ fn list_item<S: HasViewState>(s: &S, p: Palette, i: usize, now_secs: i64) -> El 
                             v.refresh_dm_inbox();
                             return;
                         }
-                        let max_dms = v
-                            .sidebar
-                            .direct_messages
-                            .iter()
-                            .filter(|dm| !dm.archived)
-                            .count()
-                            .max(1);
                         if d.phase == Phase::Up && d.clicks >= 2 && d.dy.abs() <= 4.0 {
                             v.dm_inbox_limit = DM_INBOX_PREVIEW.min(max_dms);
                             v.refresh_dm_inbox();
                             return;
                         }
                         let delta = (d.dy / LIST_ROW_HEIGHT).round() as isize;
-                        let base = d.data.round() as isize;
+                        if delta == 0 {
+                            let original = (d.data as usize).max(1);
+                            if v.dm_inbox_limit != original {
+                                v.dm_inbox_limit = original;
+                                v.refresh_dm_inbox();
+                            }
+                            return;
+                        }
+                        let base = (d.data.round() as usize).clamp(1, max_dms) as isize;
                         let next = (base + delta).clamp(1, max_dms as isize) as usize;
                         if next != v.dm_inbox_limit {
                             v.dm_inbox_limit = next;

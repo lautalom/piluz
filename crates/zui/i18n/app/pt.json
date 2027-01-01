@@ -249,6 +249,7 @@
   "dm_picker.start": "Iniciar conversa",
   "channel.topics": "Tópicos",
   "channel.compact": "Compacta",
+  "channel.resize_compact_topics": "Redimensionar a coluna dos nomes dos tópicos",
   "channel.show_topics": "Mostrar todos os tópicos deste canal",
   "channel.no_topics": "Ainda não há tópicos",
   "channel.no_topics_body": "Comece um com Novo tópico.",

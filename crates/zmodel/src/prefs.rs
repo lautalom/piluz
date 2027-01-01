@@ -6,6 +6,12 @@ use serde::{Deserialize, Serialize};
 pub const PANE_MIN_WIDTH: f32 = 180.0;
 /// Widest sidebar or Inbox Direct Message list width, in points.
 pub const PANE_MAX_WIDTH: f32 = 480.0;
+/// Narrowest Topic name column width in the compact Channel view, in points.
+pub const COMPACT_TOPIC_NAME_MIN_WIDTH: f32 = 80.0;
+/// Widest Topic name column width in the compact Channel view, in points.
+pub const COMPACT_TOPIC_NAME_MAX_WIDTH: f32 = 480.0;
+/// Default Topic name column width in the compact Channel view, in points.
+pub const COMPACT_TOPIC_NAME_DEFAULT: f32 = 220.0;
 /// Default UI font size percentage.
 pub const FONT_SIZE_DEFAULT: u16 = 100;
 /// Smallest UI font size percentage.
@@ -180,6 +186,9 @@ pub struct UserPreferences {
     pub background_strength: BackgroundStrength,
     /// Whether the view of a Channel lists each Topic on one line, without its first message.
     pub compact_topics: bool,
+    /// The width in points of the Topic name column in the compact Channel view. `None` is the
+    /// default width.
+    pub compact_topic_name_width: Option<u16>,
     pub update_mode: UpdateMode,
     pub update_frequency: UpdateFrequency,
 }
@@ -193,6 +202,12 @@ impl UserPreferences {
     /// Clamps a saved pane width into `[PANE_MIN_WIDTH, PANE_MAX_WIDTH]`.
     pub fn clamp_pane_width(width: u16) -> f32 {
         f32::from(width).clamp(PANE_MIN_WIDTH, PANE_MAX_WIDTH)
+    }
+
+    /// Clamps a saved compact Topic name column width into
+    /// `[COMPACT_TOPIC_NAME_MIN_WIDTH, COMPACT_TOPIC_NAME_MAX_WIDTH]`.
+    pub fn clamp_compact_topic_name_width(width: u16) -> f32 {
+        f32::from(width).clamp(COMPACT_TOPIC_NAME_MIN_WIDTH, COMPACT_TOPIC_NAME_MAX_WIDTH)
     }
 
     /// Clamps a font size percentage into `[FONT_SIZE_MIN, FONT_SIZE_MAX]`.

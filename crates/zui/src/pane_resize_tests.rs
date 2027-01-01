@@ -153,15 +153,40 @@ fn a_pane_stops_at_its_narrowest_and_widest() {
         let mut rt = sized(inbox("en"), WIDE);
         let [edge, ..] = element(&rt, handle.trim_end_matches("/resize-handle")).rect;
         let start = width_of(&rt, pane) + 1.0;
-        for (dx, width) in [(900.0, widest), (-900.0, PANE_MIN_WIDTH)] {
+        for (dx, width, limit_cursor) in [
+            (400.0, widest, Cursor::ResizeW),
+            (-320.0, PANE_MIN_WIDTH, Cursor::ResizeE),
+        ] {
             let (x, y) = grab(&mut rt, handle);
             drag_to(&mut rt, x + dx, y);
             let line = edge + (width - start);
             assert_eq!(guide(&rt), Some(line), "{pane} {dx}");
+            assert_eq!(rt.cursor(), limit_cursor, "{pane} {dx} during drag");
             release(&mut rt, x + dx, y);
             assert_eq!(width_of(&rt, pane), width - 1.0, "{pane} {dx}");
+            let [hx, hy, hw, hh] = element(&rt, handle).rect;
+            rt.pointer_move(hx + hw / 2.0, hy + hh / 2.0);
+            frames(&mut rt, 1);
+            assert_eq!(rt.cursor(), limit_cursor, "{pane} {dx} at rest");
         }
     }
+}
+
+#[test]
+fn the_resize_cursor_points_only_in_the_allowed_direction_at_narrow_window_limits() {
+    let mut v = PiluzViewState::demo_daily_driver();
+    v.shared.prefs.sidebar_width = Some(u16::MAX);
+    let mut rt = sized(v, (700.0, 680.0));
+    let [hx, hy, hw, hh] = element(&rt, SIDEBAR).rect;
+    rt.pointer_move(hx + hw / 2.0, hy + hh / 2.0);
+    frames(&mut rt, 1);
+    assert_eq!(rt.cursor(), Cursor::ResizeW);
+
+    drag(&mut rt, SIDEBAR, -50.0);
+    let [hx, hy, hw, hh] = element(&rt, SIDEBAR).rect;
+    rt.pointer_move(hx + hw / 2.0, hy + hh / 2.0);
+    frames(&mut rt, 1);
+    assert_eq!(rt.cursor(), Cursor::ResizeColumn);
 }
 
 #[test]

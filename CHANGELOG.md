@@ -4,6 +4,14 @@ Changes to Piluz are listed here. The format follows [Keep a Changelog](https://
 
 ## [Unreleased]
 
+### Added
+
+- Draggable vertical divider between Topic names and previews in the compact Topic list to resize the name column (double-click restores the default; saved in `settings.json` as `compact_topic_name_width`).
+
+### Changed
+
+- Resize handles on the sidebar, Inbox Direct Message list, Suggested Direct Messages divider, and compact Topic column show a one-way arrow cursor when at their limit and a two-way arrow cursor between limits.
+
 ## [0.16.0] - 2026-12-31
 
 ### Added
