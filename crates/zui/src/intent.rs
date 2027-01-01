@@ -45,6 +45,10 @@ pub enum HostIntent {
     /// User removed their custom window background image.
     ClearBackgroundImage,
     OpenUrl(String),
+    /// User requested saving an uploaded file (`/user_uploads/...`) to the download directory.
+    DownloadUpload(String),
+    /// Dismisses the most recent download status notice.
+    DismissDownloadNotice,
     OpenOrgWindow(AccountId),
     /// User typed or toggled a UI-local filter in a way that reports presence activity.
     UserActivity,
@@ -97,6 +101,11 @@ impl fmt::Debug for HostIntent {
                 .finish(),
             Self::ClearBackgroundImage => f.write_str("ClearBackgroundImage"),
             Self::OpenUrl(_) => f.debug_tuple("OpenUrl").field(&"[REDACTED]").finish(),
+            Self::DownloadUpload(_) => f
+                .debug_tuple("DownloadUpload")
+                .field(&"[REDACTED]")
+                .finish(),
+            Self::DismissDownloadNotice => f.write_str("DismissDownloadNotice"),
             Self::OpenOrgWindow(id) => f.debug_tuple("OpenOrgWindow").field(id).finish(),
             Self::UserActivity => f.write_str("UserActivity"),
             Self::MediaDirty => f.write_str("MediaDirty"),

@@ -31,7 +31,7 @@ pub use notify::{
     install_reply_handler, parse_deep_link,
 };
 pub use open_url::open_external_url;
-pub use paths::default_data_dir;
+pub use paths::{default_data_dir, default_downloads_dir, resolve_download_dir};
 pub use secrets::{
     RuneSecretStore, SECRET_SERVICE_NAME, StoredCredentials, default_secret_store,
     load_credentials, store_credentials,

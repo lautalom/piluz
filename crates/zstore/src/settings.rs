@@ -181,6 +181,12 @@ struct RawAppSettings {
     update_frequency: UpdateFrequency,
     #[serde(
         default,
+        deserialize_with = "download_dir_or_default",
+        skip_serializing_if = "Option::is_none"
+    )]
+    download_dir: Option<String>,
+    #[serde(
+        default,
         deserialize_with = "or_default",
         skip_serializing_if = "Option::is_none"
     )]
@@ -211,6 +217,7 @@ impl Serialize for AppSettings {
             compact_topic_name_width: self.prefs.compact_topic_name_width,
             update_mode: self.prefs.update_mode,
             update_frequency: self.prefs.update_frequency,
+            download_dir: self.prefs.download_dir.clone(),
             last_update_check_unix: self.last_update_check_unix,
             last_place: self.last_place.clone(),
         };
@@ -238,6 +245,7 @@ impl<'de> Deserialize<'de> for AppSettings {
                 compact_topic_name_width: raw.compact_topic_name_width,
                 update_mode: raw.update_mode,
                 update_frequency: raw.update_frequency,
+                download_dir: UserPreferences::normalized_download_dir(raw.download_dir),
             },
             last_update_check_unix: raw.last_update_check_unix,
             last_place: raw.last_place,
@@ -271,6 +279,10 @@ fn font_size_percent_or_default<'de, D: Deserializer<'de>>(
 
 fn font_family_or_default<'de, D: Deserializer<'de>>(json: D) -> Result<Option<String>, D::Error> {
     valid_or_default("font_family", "default font", json)
+}
+
+fn download_dir_or_default<'de, D: Deserializer<'de>>(json: D) -> Result<Option<String>, D::Error> {
+    valid_or_default("download_dir", "system default", json)
 }
 
 fn edit_enter_adds_line_or_default<'de, D: Deserializer<'de>>(json: D) -> Result<bool, D::Error> {
@@ -384,6 +396,7 @@ mod tests {
                     compact_topic_name_width: Some(260),
                     update_mode: UpdateMode::Manual,
                     update_frequency: UpdateFrequency::SevenDays,
+                    download_dir: Some("/tmp/piluz-downloads".to_owned()),
                 },
                 last_update_check_unix: Some(1_798_150_343),
                 last_place: Some(place(SavedView::Conversation(
@@ -433,6 +446,7 @@ mod tests {
                 locale: Some("es".to_owned()),
                 sidebar_width: Some(311),
                 dm_list_width: Some(205),
+                download_dir: Some("/tmp/downloads".to_owned()),
                 ..UserPreferences::default()
             },
             ..AppSettings::default()
@@ -443,19 +457,22 @@ mod tests {
             locale: Some("es".to_owned()),
         };
         assert_eq!(old, expected);
-        // What 0.3.1 writes has no widths, so they are the defaults again.
+        // What 0.3.1 writes has no widths or download_dir, so they are the defaults again.
         let back: AppSettings = serde_json::from_str(&serde_json::to_string(&old)?)?;
         let defaults = AppSettings {
             prefs: UserPreferences {
                 sidebar_width: None,
                 dm_list_width: None,
+                download_dir: None,
                 ..resized.prefs
             },
             ..resized
         };
         assert_eq!(back, defaults);
-        // Without a chosen width the file has neither key.
-        assert!(!serde_json::to_string(&back)?.contains("width"));
+        // Without a chosen width or download_dir the file has neither key.
+        let serialized = serde_json::to_string(&back)?;
+        assert!(!serialized.contains("width"));
+        assert!(!serialized.contains("download_dir"));
         Ok(())
     }
 
@@ -519,6 +536,16 @@ mod tests {
             ..saved.clone()
         };
         assert_eq!(load_with("locale", "5")?, expected);
+        let expected = AppSettings {
+            prefs: UserPreferences {
+                download_dir: None,
+                ..saved.prefs.clone()
+            },
+            ..saved.clone()
+        };
+        for invalid in ["5", "true", "[1]", "{\"a\":1}", "\"   \""] {
+            assert_eq!(load_with("download_dir", invalid)?, expected, "{invalid}");
+        }
         for invalid in ["1", "\"true\"", "[true]", "null"] {
             let expected = AppSettings {
                 prefs: UserPreferences {
