@@ -1222,3 +1222,65 @@ async fn fatal_error_during_planned_replacement_stops_and_deletes_old_queue() ->
     );
     s.stop().await
 }
+
+#[tokio::test]
+async fn set_channel_color_syncs_and_broadcasts_subscription_update() -> TestResult {
+    let mut s = Session::connected(fast()).await?;
+    s.sup
+        .send(SyncCommand::Request(AccountRequest::SetChannelColor {
+            channel_id: ChannelId(CHANNEL),
+            color: "#4f8de4".to_owned(),
+            previous_color: None,
+        }))?;
+    s.wait_for(1, |sig| {
+        matches!(
+            sig,
+            SyncSignal::Response(AccountResponse::ChannelColorUpdated {
+                channel_id,
+                result: Ok(()),
+                ..
+            }) if *channel_id == ChannelId(CHANNEL)
+        )
+    })
+    .await?;
+    s.wait_for(1, |sig| {
+        matches!(
+            sig,
+            SyncSignal::Event(env) if matches!(
+                &env.event,
+                zapi::ZulipEvent::Subscription {
+                    op,
+                    stream_id: Some(id),
+                    property: Some(prop),
+                    value: Some(val),
+                    ..
+                } if op == "update"
+                    && *id == CHANNEL
+                    && prop == "color"
+                    && val.as_str() == Some("#4f8de4")
+            )
+        )
+    })
+    .await?;
+
+    // Unsubscribed channel returns an error response with previous_color intact.
+    s.sup
+        .send(SyncCommand::Request(AccountRequest::SetChannelColor {
+            channel_id: ChannelId(9999),
+            color: "#e4523d".to_owned(),
+            previous_color: Some("#76ce90".to_owned()),
+        }))?;
+    s.wait_for(1, |sig| {
+        matches!(
+            sig,
+            SyncSignal::Response(AccountResponse::ChannelColorUpdated {
+                channel_id,
+                previous_color,
+                result: Err(_),
+            }) if *channel_id == ChannelId(9999)
+                && previous_color.as_deref() == Some("#76ce90")
+        )
+    })
+    .await?;
+    s.stop().await
+}

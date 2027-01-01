@@ -109,6 +109,32 @@ impl Client {
             },
         })
     }
+
+    fn color(&self, channel_id: ChannelId) -> Option<&str> {
+        self.channel(channel_id).color.as_deref()
+    }
+
+    fn set_color(&mut self, channel_id: ChannelId, color: &str) -> Vec<Effect> {
+        self.act(UiAction::SetChannelColor {
+            channel_id,
+            color: color.to_owned(),
+        })
+    }
+
+    fn color_finished(
+        &mut self,
+        previous_color: Option<&str>,
+        result: Result<(), String>,
+    ) -> Vec<Effect> {
+        self.run(ModelInput::Response {
+            account: id(),
+            response: AccountResponse::ChannelColorUpdated {
+                channel_id: GENERAL,
+                previous_color: previous_color.map(str::to_owned),
+                result,
+            },
+        })
+    }
 }
 
 fn id() -> AccountId {
@@ -355,6 +381,96 @@ fn a_new_queue_forgets_mute_changes_in_flight() {
             .and_then(WriteError::text),
         Some("Refused")
     );
+}
+
+fn saved_colors(effects: &[Effect]) -> Vec<Option<String>> {
+    effects
+        .iter()
+        .filter_map(|e| match e {
+            Effect::PersistSidebarChange {
+                change: SidebarChange::UpsertChannel(c),
+                ..
+            } if c.id == GENERAL => Some(c.color.clone()),
+            _ => None,
+        })
+        .collect()
+}
+
+#[test]
+fn changing_channel_color_updates_optimistically_and_rolls_back_on_failure() {
+    let mut client = Client::new();
+    let fx = client.set_color(GENERAL, "#4F8DE4");
+    assert_eq!(client.color(GENERAL), Some("#4f8de4"));
+    assert_eq!(saved_colors(&fx), [Some("#4f8de4".to_owned())]);
+    assert!(
+        fx.contains(&Effect::Request {
+            account: id(),
+            request: AccountRequest::SetChannelColor {
+                channel_id: GENERAL,
+                color: "#4f8de4".to_owned(),
+                previous_color: None,
+            },
+        }),
+        "{fx:?}"
+    );
+
+    let fx = client.color_finished(None, refused());
+    assert_eq!(client.color(GENERAL), None);
+    assert_eq!(saved_colors(&fx), [None]);
+    assert_eq!(
+        client
+            .acct()
+            .write_error
+            .as_ref()
+            .and_then(WriteError::text),
+        Some("Refused")
+    );
+
+    client.act(UiAction::DismissWriteError);
+    client.set_color(GENERAL, "#76ce90");
+    assert!(client.color_finished(None, Ok(())).is_empty());
+    assert_eq!(client.color(GENERAL), Some("#76ce90"));
+    assert_eq!(client.acct().write_error, None);
+}
+
+#[test]
+fn refusing_two_color_changes_rolls_back_to_original_color() {
+    let mut client = Client::new();
+    client.set_color(GENERAL, "#76ce90");
+    client.set_color(GENERAL, "#e4523d");
+    client.color_finished(None, refused());
+    assert_eq!(
+        client.color(GENERAL),
+        Some("#e4523d"),
+        "later change remains while in flight"
+    );
+    client.color_finished(Some("#76ce90"), refused());
+    assert_eq!(client.color(GENERAL), None);
+}
+
+#[test]
+fn color_subscription_event_settles_in_flight_write_and_syncs_other_clients() {
+    let mut client = Client::new();
+    client.set_color(GENERAL, "#76ce90");
+    client.subscription_update("color", json!("#76ce90"));
+    // Late failure after event settled the color does not roll back.
+    client.color_finished(None, refused());
+    assert_eq!(client.color(GENERAL), Some("#76ce90"));
+
+    // Event from another client updates and persists the color.
+    let fx = client.subscription_update("color", json!("#bd86e5"));
+    assert_eq!(client.color(GENERAL), Some("#bd86e5"));
+    assert_eq!(saved_colors(&fx), [Some("#bd86e5".to_owned())]);
+}
+
+#[test]
+fn invalid_same_or_unsubscribed_color_changes_are_ignored() {
+    let mut client = Client::new();
+    assert!(client.set_color(GENERAL, "red").is_empty());
+    assert!(client.set_color(GENERAL, "#12345").is_empty());
+    assert!(client.set_color(DESIGN, "#76ce90").is_empty());
+    client.set_color(GENERAL, "#76ce90");
+    assert!(client.set_color(GENERAL, "#76CE90").is_empty());
 }
 
 #[test]

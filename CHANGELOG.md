@@ -9,6 +9,9 @@ Changes to Piluz are listed here. The format follows [Keep a Changelog](https://
 - Choose whether others see you as online or invisible in an Organization, and set, edit, or clear your status with a text and an emoji. Both are in Settings under Account and in a dialog opened from the new last row of the sidebar, which shows your current status. Changes made in other Zulip clients show up at once.
 - The Settings dialog can be resized by dragging its edges or its bottom-right corner, within the window and down to 480 × 320. Double-click a handle to go back to the default size. The size is kept until Piluz quits.
 - Configurable sidebar section heading font size (`11`–`20` pt, default `13` pt) in Settings → Appearance, saved in `settings.json` as `sidebar_section_font_size`.
+- Per-channel color picker in the sidebar Channel menu ("Customize channel"), synced with Zulip via `POST /api/v1/users/me/subscriptions/properties` with optimistic updates and rollback on failure.
+- Optional local representative emoji per Channel in the Channel customization popover (persisted per Account and Channel in `settings.json` with a Clear option).
+- Channel indicator style setting under Settings → Appearance to choose between the colored dot and colored Channel names (with automatic WCAG 2.2 AA contrast adjustment across themes and window backgrounds).
 
 ### Changed
 

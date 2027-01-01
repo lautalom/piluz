@@ -1,6 +1,10 @@
 //! User-chosen application preferences shared between storage (`zstore`), UI (`zui`), and host (`app`).
 
+use std::collections::BTreeMap;
+
 use serde::{Deserialize, Serialize};
+
+use crate::{AccountId, ChannelId};
 
 /// Narrowest sidebar or Inbox Direct Message list width, in points.
 pub const PANE_MIN_WIDTH: f32 = 180.0;
@@ -166,6 +170,31 @@ impl BackgroundStrength {
     pub const ALL: [Self; 3] = [Self::Subtle, Self::Balanced, Self::Vivid];
 }
 
+/// How a Channel's color is shown in the sidebar.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ChannelIndicatorStyle {
+    /// Show a colored dot beside the Channel name.
+    #[default]
+    Dot,
+    /// Omit the dot and tint the Channel name in the Channel's color.
+    ColoredName,
+}
+
+impl ChannelIndicatorStyle {
+    pub const ALL: [Self; 2] = [Self::Dot, Self::ColoredName];
+}
+
+/// Normalizes a `#rrggbb` hex color string to lowercase `#rrggbb`. Returns `None` for any other
+/// input.
+pub fn normalize_hex_color(value: &str) -> Option<String> {
+    let hex = value.trim().strip_prefix('#')?;
+    if hex.len() != 6 || !hex.bytes().all(|b| b.is_ascii_hexdigit()) {
+        return None;
+    }
+    Some(format!("#{}", hex.to_ascii_lowercase()))
+}
+
 /// Preferences chosen by the user that apply across every Account and window.
 ///
 /// `Debug` prints `has_download_dir` in place of the folder path.
@@ -197,6 +226,10 @@ pub struct UserPreferences {
     pub background: BackgroundStyle,
     /// How strongly the background shows through panes.
     pub background_strength: BackgroundStrength,
+    /// How each Channel's color is shown in the sidebar.
+    pub channel_indicator_style: ChannelIndicatorStyle,
+    /// Optional local representative emoji per Channel, keyed by `"{account_id}:{channel_id}"`.
+    pub channel_emojis: BTreeMap<String, String>,
     /// Whether the view of a Channel lists each Topic on one line, without its first message.
     pub compact_topics: bool,
     /// The width in points of the Topic name column in the compact Channel view. `None` is the
@@ -282,6 +315,53 @@ impl UserPreferences {
     /// leading/trailing whitespace on real directory names).
     pub fn normalized_download_dir(dir: Option<String>) -> Option<String> {
         dir.filter(|s| !s.trim().is_empty())
+    }
+
+    /// Composite persistence key for a Channel's local representative emoji.
+    pub fn channel_emoji_key(account_id: &AccountId, channel_id: ChannelId) -> String {
+        format!("{}:{}", account_id.0, channel_id.0)
+    }
+
+    /// Normalizes a chosen Channel representative emoji (`None` when empty or invalid).
+    pub fn normalized_channel_emoji(emoji: Option<String>) -> Option<String> {
+        let trimmed = emoji?.trim().to_owned();
+        if trimmed.is_empty() || trimmed.len() > 32 || trimmed.chars().any(char::is_control) {
+            return None;
+        }
+        Some(trimmed)
+    }
+
+    /// Returns the local representative emoji chosen for `channel_id` in `account_id`, if any.
+    pub fn channel_emoji(&self, account_id: &AccountId, channel_id: ChannelId) -> Option<&str> {
+        let key = Self::channel_emoji_key(account_id, channel_id);
+        self.channel_emojis.get(&key).map(String::as_str)
+    }
+
+    /// Sets or clears the local representative emoji for `channel_id` in `account_id`.
+    pub fn set_channel_emoji(
+        &mut self,
+        account_id: &AccountId,
+        channel_id: ChannelId,
+        emoji: Option<String>,
+    ) {
+        let key = Self::channel_emoji_key(account_id, channel_id);
+        match Self::normalized_channel_emoji(emoji) {
+            Some(value) => {
+                self.channel_emojis.insert(key, value);
+            }
+            None => {
+                self.channel_emojis.remove(&key);
+            }
+        }
+    }
+
+    /// Removes all saved representative channel emojis belonging to `account_id`.
+    /// Returns `true` if any entry was removed.
+    pub fn remove_account_channel_emojis(&mut self, account_id: &AccountId) -> bool {
+        let prefix = format!("{}:", account_id.0);
+        let before = self.channel_emojis.len();
+        self.channel_emojis.retain(|k, _| !k.starts_with(&prefix));
+        self.channel_emojis.len() != before
     }
 }
 

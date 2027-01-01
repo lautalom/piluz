@@ -11,7 +11,7 @@ use rune_i18n::{DateSkeleton, TimeZone};
 use zmodel::{ActiveView, ConversationKey, UiAction};
 
 use crate::channel_browser::channel_browser;
-use crate::channel_list::{channel_menu, channels_section};
+use crate::channel_list::{channel_customize, channel_menu, channels_section};
 use crate::channel_view::{back_to_channel, channel_view, cut_start};
 use crate::composer::{self, ComposerMode, action_button, focus_body};
 use crate::dm_inbox::{dm_inbox, dm_menu, header_button, person_name, presence_dot, with_presence};
@@ -96,6 +96,9 @@ pub fn view<S: HasViewState>(state: &S, cx: &mut Cx<S>) -> El {
     let menu = (sidebar_shown && !v.login.open)
         .then(|| channel_menu::<S>(&p, v))
         .flatten();
+    let customize_menu = (sidebar_shown && !v.login.open)
+        .then(|| channel_customize::<S>(&p, v))
+        .flatten();
     let dm_menu = (!v.login.open).then(|| dm_menu::<S>(&p, v)).flatten();
     let schedule_menu = (!v.login.open)
         .then(|| crate::composer::schedule_menu::<S>(&p, v))
@@ -158,6 +161,7 @@ pub fn view<S: HasViewState>(state: &S, cx: &mut Cx<S>) -> El {
         .children(update_error::<S>(&p, v))
         .children(status_bar::<S>(&p, v))
         .children(menu)
+        .children(customize_menu)
         .children(dm_menu)
         .children(schedule_menu)
         .children(message_menu)

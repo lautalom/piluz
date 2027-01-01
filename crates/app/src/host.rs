@@ -3336,6 +3336,15 @@ impl AppHost {
             self.clear_pending_seen();
         }
         self.dirty_snapshots.remove(&id);
+        if self.settings.prefs.remove_account_channel_emojis(&id) {
+            self.apply_settings();
+            if !self.offline_scene
+                && let Some(data_dir) = self.vault.data_dir()
+                && let Err(err) = self.settings.save(data_dir)
+            {
+                tracing::warn!(error = %err, "could not save settings after account removal");
+            }
+        }
         self.for_each_window(|host| host.view.forget_account(&id));
         // The projection that follows drops the decoded images and the open spoilers, as it does
         // whenever the active Account changes, and redraws the rows that showed them.

@@ -63,8 +63,8 @@ pub const DM_INBOX_PREVIEW: usize = 6;
 pub const DM_INBOX_PAGE: usize = 40;
 
 pub use zmodel::{
-    BackgroundError, BackgroundStrength, BackgroundStyle, FONT_SIZE_DEFAULT, FONT_SIZE_MAX,
-    FONT_SIZE_MIN, FONT_SIZE_STEP, SIDEBAR_SECTION_FONT_SIZE_DEFAULT,
+    BackgroundError, BackgroundStrength, BackgroundStyle, ChannelIndicatorStyle, FONT_SIZE_DEFAULT,
+    FONT_SIZE_MAX, FONT_SIZE_MIN, FONT_SIZE_STEP, SIDEBAR_SECTION_FONT_SIZE_DEFAULT,
     SIDEBAR_SECTION_FONT_SIZE_MAX, SIDEBAR_SECTION_FONT_SIZE_MIN, SIDEBAR_SECTION_FONT_SIZE_STEP,
     ThemeMode, ThemePreset, UpdateFrequency, UpdateMode, UserPreferences,
 };
@@ -2315,10 +2315,13 @@ impl PiluzViewState {
         self.drop_hidden_channel_menu();
     }
 
-    /// Forgets an open Channel menu once its Channel or the sidebar is gone, so that the menu does
-    /// not come back with them and take focus.
+    /// Forgets an open Channel menu or customization popover once its Channel or the sidebar is
+    /// gone, so that the overlay does not come back with them and take focus.
     pub(crate) fn drop_hidden_channel_menu(&mut self) {
-        let Some(id) = self.channel_menu() else {
+        let Some(id) = self
+            .channel_menu()
+            .or_else(|| self.channel_customize().map(|c| c.channel_id))
+        else {
             return;
         };
         if !self.sidebar_open.unwrap_or(!self.narrow_window)

@@ -22,11 +22,11 @@ impl<T> Default for PendingWrites<T> {
     }
 }
 
-impl<T: Copy + PartialEq> PendingWrites<T> {
+impl<T: Clone + PartialEq> PendingWrites<T> {
     pub fn begin(&mut self, previous: T) {
         self.0.push(PendingWrite {
+            revert_to: previous.clone(),
             previous,
-            revert_to: previous,
         });
     }
 
@@ -52,7 +52,7 @@ impl<T: Copy + PartialEq> PendingWrites<T> {
 }
 
 /// Finishes a pending write inside `map`, removing the key once no writes remain for it.
-pub(crate) fn finish_in<K: Ord, T: Copy + PartialEq>(
+pub(crate) fn finish_in<K: Ord, T: Clone + PartialEq>(
     map: &mut std::collections::BTreeMap<K, PendingWrites<T>>,
     key: &K,
     previous: T,

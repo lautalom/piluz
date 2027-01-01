@@ -9,7 +9,8 @@ use rune::{
     SurfaceFit, Tx, col, el, icon, row, text,
 };
 use zmodel::{
-    BackgroundError, BackgroundStrength, BackgroundStyle, ThemeMode, ThemePreset, UiAction,
+    AccountId, BackgroundError, BackgroundStrength, BackgroundStyle, ChannelId,
+    ChannelIndicatorStyle, ThemeMode, ThemePreset, UiAction,
 };
 
 use crate::background::preview_pattern;
@@ -64,6 +65,14 @@ pub enum SettingsChange {
     Background(BackgroundStyle),
     /// How strongly the background shows through panes.
     BackgroundStrength(BackgroundStrength),
+    /// How each Channel's color is shown in the sidebar.
+    ChannelIndicatorStyle(ChannelIndicatorStyle),
+    /// Optional local representative emoji for a Channel (`None` clears it).
+    ChannelEmoji {
+        account_id: AccountId,
+        channel_id: ChannelId,
+        emoji: Option<String>,
+    },
     /// Whether the view of a Channel lists each Topic on one line.
     CompactTopics(bool),
     /// Whether Piluz looks for releases by itself.
@@ -90,6 +99,12 @@ impl SettingsChange {
             Self::ThemePreset(preset) => prefs.theme_preset = *preset,
             Self::Background(style) => prefs.background = *style,
             Self::BackgroundStrength(strength) => prefs.background_strength = *strength,
+            Self::ChannelIndicatorStyle(style) => prefs.channel_indicator_style = *style,
+            Self::ChannelEmoji {
+                account_id,
+                channel_id,
+                emoji,
+            } => prefs.set_channel_emoji(account_id, *channel_id, emoji.clone()),
             Self::CompactTopics(compact) => prefs.compact_topics = *compact,
             Self::AutomaticUpdates(automatic) => {
                 prefs.update_mode = if *automatic {
@@ -302,6 +317,30 @@ impl PiluzViewState {
             return;
         }
         self.queue_setting(SettingsChange::DownloadDir(choice));
+    }
+
+    fn choose_channel_indicator_style(&mut self, style: ChannelIndicatorStyle) {
+        if self.shared.prefs.channel_indicator_style == style {
+            return;
+        }
+        self.queue_setting(SettingsChange::ChannelIndicatorStyle(style));
+    }
+
+    pub(crate) fn set_channel_emoji(
+        &mut self,
+        account_id: AccountId,
+        channel_id: ChannelId,
+        emoji: Option<String>,
+    ) {
+        let normalized = UserPreferences::normalized_channel_emoji(emoji);
+        if self.shared.prefs.channel_emoji(&account_id, channel_id) == normalized.as_deref() {
+            return;
+        }
+        self.queue_setting(SettingsChange::ChannelEmoji {
+            account_id,
+            channel_id,
+            emoji: normalized,
+        });
     }
 }
 
@@ -1855,6 +1894,40 @@ fn topic_list_section<S: HasViewState>(p: &Palette, v: &PiluzViewState) -> El {
     )
 }
 
+fn channel_indicator_name(tr: Tr, style: ChannelIndicatorStyle) -> &'static str {
+    match style {
+        ChannelIndicatorStyle::Dot => t!(tr, "settings.channel_indicator_dot"),
+        ChannelIndicatorStyle::ColoredName => t!(tr, "settings.channel_indicator_colored_name"),
+    }
+}
+
+fn channel_indicator_key(style: ChannelIndicatorStyle) -> &'static str {
+    match style {
+        ChannelIndicatorStyle::Dot => "channel-indicator-dot",
+        ChannelIndicatorStyle::ColoredName => "channel-indicator-colored-name",
+    }
+}
+
+fn channel_indicator_section<S: HasViewState>(p: &Palette, v: &PiluzViewState) -> El {
+    let tr = v.tr();
+    let label = t!(tr, "settings.channel_indicator");
+    let current = v.shared.prefs.channel_indicator_style;
+    section(p, "settings-channel-indicator", label).child(
+        choices("channel-indicators", label).children(ChannelIndicatorStyle::ALL.map(|style| {
+            let on = current == style;
+            choice(
+                p,
+                channel_indicator_key(style).to_owned(),
+                channel_indicator_name(tr, style),
+                on,
+            )
+            .on_press(move |s: &mut S| {
+                s.view_state_mut().choose_channel_indicator_style(style);
+            })
+        })),
+    )
+}
+
 fn languages<S: HasViewState>(p: &Palette, v: &PiluzViewState) -> El {
     let tr = v.tr();
     section(p, "settings-language", t!(tr, "settings.language")).child(
@@ -1956,6 +2029,7 @@ pub(crate) fn settings_dialog<S: HasViewState>(
             theme_mode_section::<S>(p, v),
             theme_preset_section::<S>(p, v),
             background_section::<S>(p, v),
+            channel_indicator_section::<S>(p, v),
             font_size_section::<S>(p, v),
             sidebar_section_font_size_section::<S>(p, v),
             font_family_section::<S>(p, v),

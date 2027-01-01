@@ -41,8 +41,8 @@ pub use mcp_presence::{McpClientRecord, McpPresenceGuard, list_active_mcp_client
 pub use media::{DEFAULT_MEDIA_CAPACITY_BYTES, MediaCache};
 pub use outbox::{OUTBOX_SCHEMA_VERSION, OutboxStore};
 pub use settings::{
-    AppSettings, BackgroundStrength, BackgroundStyle, SavedPlace, SavedView, ThemeMode,
-    ThemePreset, UpdateFrequency, UpdateMode, UserPreferences,
+    AppSettings, BackgroundStrength, BackgroundStyle, ChannelIndicatorStyle, SavedPlace, SavedView,
+    ThemeMode, ThemePreset, UpdateFrequency, UpdateMode, UserPreferences,
 };
 pub use sha256::{sha256, sha256_hex};
 pub use store::{
