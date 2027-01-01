@@ -1986,6 +1986,10 @@ const PULSE: Cycle = Cycle {
     fps: 30.0,
 };
 
+/// Minimum width of the update progress pill so proportional percentage digits do not shift
+/// adjacent status bar buttons while downloading or preparing.
+const UPDATE_PROGRESS_MIN_W: f32 = 240.0;
+
 /// The update notice while the release is downloaded and prepared: text over a bar that fills up,
 /// or that fades in and out without a `percent`.
 fn progress_pill(p: &Palette, shown: &str, label: &str, percent: Option<u8>) -> El {
@@ -2016,6 +2020,7 @@ fn progress_pill(p: &Palette, shown: &str, label: &str, percent: Option<u8>) -> 
         .label(label.to_owned())
         .range_value(percent.map_or(f64::NAN, f64::from), 0.0, 100.0)
         .h(24.0)
+        .min_w(UPDATE_PROGRESS_MIN_W)
         .px(10.0)
         .radius(6.0)
         .center()

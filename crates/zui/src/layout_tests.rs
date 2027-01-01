@@ -644,6 +644,37 @@ fn assert_update_fits(
 }
 
 #[test]
+fn update_progress_keeps_constant_width_across_percentages() {
+    let base = tiled("en");
+    let mut rt = sized(base.clone(), TILED);
+    for locale in supported_locales() {
+        let mut widths = Vec::new();
+        for percent in [0, 1, 8, 50, 100] {
+            let mut v = base.clone();
+            v.set_locale(locale);
+            v.shared.available_update = Some(UpdateNotice {
+                version: "10.20.30".to_owned(),
+                notes_url: Some("https://piluz.zune.test/notes".to_owned()),
+                install: UpdateInstall::Downloading(crate::UpdateProgress {
+                    step: crate::UpdateStep::Downloading,
+                    percent: Some(percent),
+                }),
+            });
+            show(&mut rt, v);
+            let rect = element(&rt, "update-available").rect;
+            widths.push(rect[2]);
+        }
+        let first = widths[0];
+        for (i, w) in widths.iter().enumerate() {
+            assert!(
+                (w - first).abs() < 0.5,
+                "{locale}: width changed across percentages: {widths:?} (index {i})"
+            );
+        }
+    }
+}
+
+#[test]
 fn a_window_with_nothing_open_fits_in_every_locale() {
     let mut app = demo_daily_driver_app_state();
     app.accounts[0].set_active_view(None);
