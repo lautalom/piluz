@@ -929,6 +929,31 @@ fn channel_customize_popover_changes_color_and_emoji_and_clears() {
         "{}",
         focused(&rt)
     );
+
+    // A Channel whose color is outside the 24-color palette shows an extra selected swatch.
+    if let Some(ch) = rt
+        .state
+        .sidebar
+        .channels
+        .iter_mut()
+        .find(|c| c.id == GENERAL)
+    {
+        ch.color = Some("#123456".to_owned());
+    }
+    rt.state
+        .open_overlay(crate::ActiveOverlay::ChannelCustomize(
+            crate::ChannelCustomizeState {
+                channel_id: GENERAL,
+                emoji_category: 0,
+            },
+        ));
+    settle(&mut rt);
+    assert!(has(&rt, "channel-color-current"));
+    assert!(has(&rt, "channel-color-current/check"));
+    assert_eq!(
+        element(&rt, "channel-color-current").label.as_deref(),
+        Some("#123456")
+    );
 }
 
 #[test]
@@ -943,6 +968,14 @@ fn channel_indicator_style_switches_between_dot_and_colored_name_with_emoji() {
         crate::ChannelIndicatorStyle::Dot
     );
     assert!(has(&rt, "channel-3/header/open/color"));
+    let p = crate::theme::palette(crate::ThemePreset::Default, true);
+    let dot_color = crate::channel_list::channel_name_color(
+        false,
+        Some("#76ce90"),
+        crate::ChannelIndicatorStyle::Dot,
+        &p,
+    );
+    assert_eq!(dot_color, p.text);
 
     // Open Settings -> Appearance and select Colored channel name.
     rt.state
@@ -956,9 +989,26 @@ fn channel_indicator_style_switches_between_dot_and_colored_name_with_emoji() {
     rt.state.close_settings();
     settle(&mut rt);
 
-    // Dot is gone in ColoredName mode.
+    // Dot is gone in ColoredName mode and the Channel name color tints away from default text
+    // while muted Channels remain subdued.
     assert!(!has(&rt, "channel-3/header/open/color"));
     assert!(!has(&rt, "channel-3/header/open/channel-emoji"));
+    let colored = crate::channel_list::channel_name_color(
+        false,
+        Some("#76ce90"),
+        crate::ChannelIndicatorStyle::ColoredName,
+        &p,
+    );
+    assert_ne!(colored, p.text);
+    assert_eq!(
+        crate::channel_list::channel_name_color(
+            true,
+            Some("#76ce90"),
+            crate::ChannelIndicatorStyle::ColoredName,
+            &p,
+        ),
+        p.text_faint
+    );
     assert_audit_clean(&rt, "colored channel name mode");
 
     // Adding a custom emoji still shows the emoji alongside the colored name.

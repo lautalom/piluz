@@ -42,37 +42,37 @@ pub(crate) const CHANNEL_COLOR_PALETTE: [&str; 24] = [
 ];
 
 struct EmojiCategory {
-    label_key: &'static str,
+    label: fn(Tr) -> &'static str,
     emojis: &'static [&'static str],
 }
 
 const CHANNEL_EMOJI_CATEGORIES: [EmojiCategory; 5] = [
     EmojiCategory {
-        label_key: "channel.customize_emoji_places",
+        label: |tr| t!(tr, "channel.customize_emoji_places"),
         emojis: &[
             "🏠", "🏢", "🏡", "🏫", "🏥", "🏦", "🏰", "🗼", "🌉", "🌍", "🏝️", "🏕️",
         ],
     },
     EmojiCategory {
-        label_key: "channel.customize_emoji_faces",
+        label: |tr| t!(tr, "channel.customize_emoji_faces"),
         emojis: &[
             "😀", "😎", "🤔", "🥳", "🤖", "👻", "🧠", "👀", "👋", "🙌", "🔥", "❤️",
         ],
     },
     EmojiCategory {
-        label_key: "channel.customize_emoji_work",
+        label: |tr| t!(tr, "channel.customize_emoji_work"),
         emojis: &[
             "💻", "🛠️", "⚙️", "🐛", "🚀", "📦", "🧪", "📊", "📈", "📝", "📚", "🔒",
         ],
     },
     EmojiCategory {
-        label_key: "channel.customize_emoji_objects",
+        label: |tr| t!(tr, "channel.customize_emoji_objects"),
         emojis: &[
             "📣", "🔔", "🎯", "💡", "📌", "📎", "🗂️", "🗓️", "🎨", "🎵", "☕", "🏆",
         ],
     },
     EmojiCategory {
-        label_key: "channel.customize_emoji_symbols",
+        label: |tr| t!(tr, "channel.customize_emoji_symbols"),
         emojis: &[
             "⭐", "✨", "⚡", "✅", "❓", "❗", "💬", "🔁", "🔗", "🏷️", "🧭", "🧩",
         ],
@@ -699,17 +699,7 @@ fn channel_row<S: HasViewState>(
     } else {
         None
     };
-    let name_color = if ch.muted {
-        p.text_faint
-    } else if indicator_style == ChannelIndicatorStyle::ColoredName {
-        ch.color
-            .as_deref()
-            .and_then(parse_hex_color)
-            .map(|c| legible_channel_color(c, p))
-            .unwrap_or(p.text)
-    } else {
-        p.text
-    };
+    let name_color = channel_name_color(ch.muted, ch.color.as_deref(), indicator_style, p);
     let name = row()
         .key("open")
         .role("button")
@@ -932,14 +922,45 @@ pub(crate) fn channel_menu<S: HasViewState>(p: &Palette, v: &PiluzViewState) -> 
     )
 }
 
-fn category_label(tr: Tr, label_key: &'static str) -> &'static str {
-    match label_key {
-        "channel.customize_emoji_places" => t!(tr, "channel.customize_emoji_places"),
-        "channel.customize_emoji_faces" => t!(tr, "channel.customize_emoji_faces"),
-        "channel.customize_emoji_work" => t!(tr, "channel.customize_emoji_work"),
-        "channel.customize_emoji_objects" => t!(tr, "channel.customize_emoji_objects"),
-        _ => t!(tr, "channel.customize_emoji_symbols"),
-    }
+fn color_swatch<S: HasViewState>(
+    p: &Palette,
+    id: ChannelId,
+    key: String,
+    hex: &str,
+    selected: bool,
+) -> El {
+    let fill = parse_hex_color(hex).unwrap_or(p.accent);
+    let check_ink = if contrast_ratio(Color::WHITE, fill) >= contrast_ratio(Color::BLACK, fill) {
+        Color::WHITE
+    } else {
+        Color::BLACK
+    };
+    let color_str = hex.to_owned();
+    el().key(key)
+        .role("radio")
+        .label(hex.to_owned())
+        .checked(selected)
+        .size(24.0, 24.0)
+        .shrink_by(0.0)
+        .radius(12.0)
+        .center()
+        .fill(fill)
+        .border(
+            if selected { 2.0 } else { 1.0 },
+            if selected { p.text } else { p.hairline },
+        )
+        .on_press(move |s: &mut S| {
+            s.view_state_mut().push_action(UiAction::SetChannelColor {
+                channel_id: id,
+                color: color_str.clone(),
+            });
+        })
+        .children(selected.then(|| {
+            icon(&CHECK, 12.0)
+                .key("check")
+                .color(check_ink)
+                .a11y_hidden()
+        }))
 }
 
 /// The Channel customization popover: lets the user pick a Zulip-synced `#rrggbb` color and an
@@ -956,48 +977,24 @@ pub(crate) fn channel_customize<S: HasViewState>(p: &Palette, v: &PiluzViewState
         .as_ref()
         .and_then(|account| v.shared.prefs.channel_emoji(account, id));
 
-    let swatches = CHANNEL_COLOR_PALETTE.iter().enumerate().map(|(i, &hex)| {
-        let fill = parse_hex_color(hex).unwrap_or(p.accent);
-        let selected = current_color.as_deref() == Some(hex);
-        let check_ink = if contrast_ratio(Color::WHITE, fill) >= contrast_ratio(Color::BLACK, fill)
-        {
-            Color::WHITE
-        } else {
-            Color::BLACK
-        };
-        let color_str = hex.to_owned();
-        el().key(format!("channel-color-{i}"))
-            .role("radio")
-            .label(hex)
-            .checked(selected)
-            .size(24.0, 24.0)
-            .shrink_by(0.0)
-            .radius(12.0)
-            .center()
-            .fill(fill)
-            .border(
-                if selected { 2.0 } else { 1.0 },
-                if selected { p.text } else { p.hairline },
-            )
-            .on_press(move |s: &mut S| {
-                s.view_state_mut().push_action(UiAction::SetChannelColor {
-                    channel_id: id,
-                    color: color_str.clone(),
-                });
-            })
-            .children(selected.then(|| {
-                icon(&CHECK, 12.0)
-                    .key("check")
-                    .color(check_ink)
-                    .a11y_hidden()
-            }))
-    });
+    let extra_swatch = current_color
+        .as_deref()
+        .filter(|hex| !CHANNEL_COLOR_PALETTE.contains(hex))
+        .map(|hex| color_swatch::<S>(p, id, "channel-color-current".to_owned(), hex, true));
+    let swatches = CHANNEL_COLOR_PALETTE
+        .iter()
+        .enumerate()
+        .map(|(i, &hex)| {
+            let selected = current_color.as_deref() == Some(hex);
+            color_swatch::<S>(p, id, format!("channel-color-{i}"), hex, selected)
+        })
+        .chain(extra_swatch);
 
     let cat_index = state
         .emoji_category
         .min(CHANNEL_EMOJI_CATEGORIES.len().saturating_sub(1));
     let cat_tabs = CHANNEL_EMOJI_CATEGORIES.iter().enumerate().map(|(i, cat)| {
-        let label = category_label(tr, cat.label_key);
+        let label = (cat.label)(tr);
         let on = i == cat_index;
         el().key(format!("channel-emoji-cat-{i}"))
             .role("tab")
@@ -1029,7 +1026,7 @@ pub(crate) fn channel_customize<S: HasViewState>(p: &Palette, v: &PiluzViewState
     });
 
     let active_cat = &CHANNEL_EMOJI_CATEGORIES[cat_index];
-    let active_cat_label = category_label(tr, active_cat.label_key);
+    let active_cat_label = (active_cat.label)(tr);
     let emoji_buttons = active_cat.emojis.iter().enumerate().map(|(i, &emoji)| {
         let selected = current_emoji == Some(emoji);
         let account = active_account.clone();
@@ -1185,6 +1182,25 @@ fn channel_emoji_indicator(emoji: &str) -> El {
         .center()
         .a11y_hidden()
         .child(text(emoji.to_owned()).key("glyph").font(SMALL))
+}
+
+/// Computes the text color for a Channel name in the sidebar.
+pub(crate) fn channel_name_color(
+    muted: bool,
+    color: Option<&str>,
+    style: ChannelIndicatorStyle,
+    p: &Palette,
+) -> Color {
+    if muted {
+        p.text_faint
+    } else if style == ChannelIndicatorStyle::ColoredName {
+        color
+            .and_then(parse_hex_color)
+            .map(|c| legible_channel_color(c, p))
+            .unwrap_or(p.text)
+    } else {
+        p.text
+    }
 }
 
 /// A dot in a Channel's colour, if it has one that can be drawn.

@@ -210,6 +210,19 @@ mod tests {
             &mut first,
             SettingsChange::DownloadDir(Some("/tmp/piluz-dl".to_owned())),
         );
+        change(
+            &mut first,
+            SettingsChange::ChannelIndicatorStyle(zmodel::ChannelIndicatorStyle::ColoredName),
+        );
+        let acct_id = zmodel::AccountId("acct-1".to_owned());
+        change(
+            &mut first,
+            SettingsChange::ChannelEmoji {
+                account_id: acct_id.clone(),
+                channel_id: zmodel::ChannelId(7),
+                emoji: Some("🚀".to_owned()),
+            },
+        );
         assert_eq!(
             AppSettings::load(dir.path())?,
             AppSettings {
@@ -227,6 +240,11 @@ mod tests {
                     background: zmodel::BackgroundStyle::Mesh,
                     background_strength: zmodel::BackgroundStrength::Vivid,
                     download_dir: Some("/tmp/piluz-dl".to_owned()),
+                    channel_indicator_style: zmodel::ChannelIndicatorStyle::ColoredName,
+                    channel_emojis: std::collections::BTreeMap::from([(
+                        "acct-1:7".to_owned(),
+                        "🚀".to_owned()
+                    )]),
                     ..UserPreferences::default()
                 },
                 ..AppSettings::default()
@@ -251,6 +269,11 @@ mod tests {
                 background: zmodel::BackgroundStyle::Mesh,
                 background_strength: zmodel::BackgroundStrength::Vivid,
                 download_dir: Some("/tmp/piluz-dl".to_owned()),
+                channel_indicator_style: zmodel::ChannelIndicatorStyle::ColoredName,
+                channel_emojis: std::collections::BTreeMap::from([(
+                    "acct-1:7".to_owned(),
+                    "🚀".to_owned()
+                )]),
                 ..UserPreferences::default()
             }
         );
@@ -279,8 +302,63 @@ mod tests {
 
         // Back to the default width leaves nothing in the file.
         change(&mut second, SettingsChange::SidebarWidth(None));
+        change(
+            &mut second,
+            SettingsChange::ChannelEmoji {
+                account_id: acct_id,
+                channel_id: zmodel::ChannelId(7),
+                emoji: None,
+            },
+        );
         let json = fs::read_to_string(dir.path().join(AppSettings::FILE_NAME))?;
-        assert!(!json.contains("sidebar_width") && json.contains("dm_list_width"));
+        assert!(
+            !json.contains("sidebar_width")
+                && !json.contains("channel_emojis")
+                && json.contains("dm_list_width")
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn removing_an_account_clears_its_channel_emojis() -> Result<(), StoreError> {
+        let dir = tempfile::tempdir()?;
+        let mut h = host(dir.path());
+        let a1 = zmodel::AccountId("acct-1".to_owned());
+        let a2 = zmodel::AccountId("acct-2".to_owned());
+        h.app_state.accounts.push(zmodel::AccountState::new(
+            a1.clone(),
+            "https://one.example.test",
+        ));
+        h.app_state.accounts.push(zmodel::AccountState::new(
+            a2.clone(),
+            "https://two.example.test",
+        ));
+        change(
+            &mut h,
+            SettingsChange::ChannelEmoji {
+                account_id: a1.clone(),
+                channel_id: zmodel::ChannelId(3),
+                emoji: Some("🏠".to_owned()),
+            },
+        );
+        change(
+            &mut h,
+            SettingsChange::ChannelEmoji {
+                account_id: a2.clone(),
+                channel_id: zmodel::ChannelId(9),
+                emoji: Some("🚀".to_owned()),
+            },
+        );
+        h.remove_account_from_main(a1);
+        let loaded = AppSettings::load(dir.path())?;
+        assert_eq!(
+            loaded.prefs.channel_emojis,
+            std::collections::BTreeMap::from([("acct-2:9".to_owned(), "🚀".to_owned())])
+        );
+        assert_eq!(
+            h.view.shared.prefs.channel_emojis,
+            loaded.prefs.channel_emojis
+        );
         Ok(())
     }
 

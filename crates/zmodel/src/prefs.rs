@@ -354,6 +354,15 @@ impl UserPreferences {
             }
         }
     }
+
+    /// Removes all saved representative channel emojis belonging to `account_id`.
+    /// Returns `true` if any entry was removed.
+    pub fn remove_account_channel_emojis(&mut self, account_id: &AccountId) -> bool {
+        let prefix = format!("{}:", account_id.0);
+        let before = self.channel_emojis.len();
+        self.channel_emojis.retain(|k, _| !k.starts_with(&prefix));
+        self.channel_emojis.len() != before
+    }
 }
 
 #[cfg(test)]

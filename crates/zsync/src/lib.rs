@@ -137,7 +137,7 @@ impl Default for SyncConfig {
 ///
 /// At most 32 message pages (history, feeds, recent Direct Messages, all-Organizations searches, and
 /// first messages of Topics), 32 media downloads, 4 Topic lists, and 32 writes run at once. `SubscribeChannel`,
-/// `UnsubscribeChannel`, `SetChannelMuted`, and `UpdateUserTopic` run one at a time in the order
+/// `UnsubscribeChannel`, `SetChannelMuted`, `SetChannelColor`, and `UpdateUserTopic` run one at a time in the order
 /// they were sent, so the server ends at the last one. Each kind has its own queue of up to 1024 more (4096 for
 /// Topic lists), and commands past that report an error right away. When a fetch gets HTTP 429, no
 /// new fetch starts until the server's `Retry-After` has passed; the ones already sent report their
@@ -845,8 +845,8 @@ struct Loop {
     /// Every other command. A queue expiry leaves this lane alone so each write still reports
     /// its result; shutdown aborts it.
     writes: Lane,
-    /// `SubscribeChannel`, `UnsubscribeChannel`, `SetChannelMuted`, and `UpdateUserTopic`, one at
-    /// a time. A queue expiry leaves this lane alone too.
+    /// `SubscribeChannel`, `UnsubscribeChannel`, `SetChannelMuted`, `SetChannelColor`, and
+    /// `UpdateUserTopic`, one at a time. A queue expiry leaves this lane alone too.
     channel_writes: Lane,
     /// `MarkFlags` and `MarkFlagsForNarrow` for `"starred"`, one at a time in FIFO order so rapid
     /// star toggles settle at the last choice without blocking channel writes. A queue expiry

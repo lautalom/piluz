@@ -177,24 +177,46 @@ fn mix_color(a: Color, b: Color, t: f32) -> Color {
     }
 }
 
+fn composite_over(fg: Color, bg: Color) -> Color {
+    let a = fg.a.clamp(0.0, 1.0);
+    Color {
+        r: fg.r * a + bg.r * (1.0 - a),
+        g: fg.g * a + bg.g * (1.0 - a),
+        b: fg.b * a + bg.b * (1.0 - a),
+        a: 1.0,
+    }
+}
+
 pub(crate) fn contrast_ratio(a: Color, b: Color) -> f32 {
     let (la, lb) = (a.luminance() + 0.05, b.luminance() + 0.05);
     la.max(lb) / la.min(lb)
 }
 
 /// Adjusts a Channel's color so it remains legible (WCAG 2.2 AA, >= 4.5:1) when used as text on
-/// the sidebar's resting, hover, and active surfaces.
+/// the sidebar's resting, hover, and active surfaces, including translucent panes over a window
+/// background.
 pub(crate) fn legible_channel_color(color: Color, p: &Palette) -> Color {
     const MIN_CONTRAST: f32 = 4.5;
-    let surfaces = [p.sidebar, p.raised, p.active_row];
+    let worst_pane = (p.pane_sidebar.a < 1.0).then(|| {
+        let worst_under = if p.is_dark {
+            Color::WHITE
+        } else {
+            Color::BLACK
+        };
+        composite_over(p.pane_sidebar, worst_under)
+    });
     let min_contrast = |c: Color| {
-        surfaces
-            .iter()
-            .map(|&bg| contrast_ratio(c, bg))
+        [p.sidebar, p.raised, p.active_row]
+            .into_iter()
+            .chain(worst_pane)
+            .map(|bg| contrast_ratio(c, bg))
             .fold(f32::INFINITY, f32::min)
     };
     if min_contrast(color) >= MIN_CONTRAST {
         return color;
+    }
+    if min_contrast(p.text) < MIN_CONTRAST {
+        return p.text;
     }
     let mut lo = 0.0_f32;
     let mut hi = 1.0_f32;
@@ -1016,16 +1038,6 @@ mod tests {
         assert!(failing.is_empty(), "below 4.5:1: {failing:#?}");
     }
 
-    fn composite_over(fg: Color, bg: Color) -> Color {
-        let a = fg.a.clamp(0.0, 1.0);
-        Color {
-            r: fg.r * a + bg.r * (1.0 - a),
-            g: fg.g * a + bg.g * (1.0 - a),
-            b: fg.b * a + bg.b * (1.0 - a),
-            a: 1.0,
-        }
-    }
-
     #[test]
     fn palette_with_background_meets_wcag_aa() {
         let mut failing: Vec<String> = Vec::new();
@@ -1216,26 +1228,72 @@ mod tests {
             .iter()
             .copied()
             .chain(["#000000", "#ffffff", "#222222", "#eeeeee"]);
-        for preset in ThemePreset::ALL {
-            for dark_mode in [true, false] {
-                let p = palette(preset, dark_mode);
+        let check_palette =
+            |label: &str, p: &Palette, worst_under: Color, failing: &mut Vec<String>| {
+                let pane_bg = if p.pane_sidebar.a < 1.0 {
+                    Some(("pane_sidebar", composite_over(p.pane_sidebar, worst_under)))
+                } else {
+                    None
+                };
                 for hex in samples.clone() {
                     let Some(raw) = crate::view::parse_hex_color(hex) else {
                         failing.push(format!("unparseable hex {hex}"));
                         continue;
                     };
-                    let adjusted = legible_channel_color(raw, &p);
+                    let adjusted = legible_channel_color(raw, p);
                     for (surface_name, bg) in [
                         ("sidebar", p.sidebar),
                         ("raised", p.raised),
                         ("active_row", p.active_row),
-                    ] {
+                    ]
+                    .into_iter()
+                    .chain(pane_bg)
+                    {
                         let ratio = contrast(adjusted, bg);
                         if ratio < 4.49 {
-                            failing.push(format!(
-                                "{preset:?} dark={dark_mode} {hex} on {surface_name}: {ratio:.2}:1"
-                            ));
+                            failing.push(format!("{label} {hex} on {surface_name}: {ratio:.2}:1"));
                         }
+                    }
+                }
+            };
+        for preset in ThemePreset::ALL {
+            for dark_mode in [true, false] {
+                let solid = palette(preset, dark_mode);
+                let worst_custom = if dark_mode {
+                    Color::WHITE
+                } else {
+                    Color::BLACK
+                };
+                check_palette(
+                    &format!("{preset:?} dark={dark_mode} solid"),
+                    &solid,
+                    worst_custom,
+                    &mut failing,
+                );
+                let (_, _, rgba) = crate::background::test_mesh_rgba(preset, &solid);
+                let mut worst_mesh = solid.window;
+                for px in rgba.as_chunks::<4>().0 {
+                    let c = Color::srgb(
+                        (u32::from(px[0]) << 16) | (u32::from(px[1]) << 8) | u32::from(px[2]),
+                    );
+                    if (dark_mode && c.luminance() > worst_mesh.luminance())
+                        || (!dark_mode && c.luminance() < worst_mesh.luminance())
+                    {
+                        worst_mesh = c;
+                    }
+                }
+                for (bg_style, has_custom, worst_under) in [
+                    (BackgroundStyle::Custom, true, worst_custom),
+                    (BackgroundStyle::Mesh, false, worst_mesh),
+                ] {
+                    for strength in [BackgroundStrength::Subtle, BackgroundStrength::Balanced] {
+                        let p = solid.with_background(bg_style, strength, has_custom);
+                        check_palette(
+                            &format!("{preset:?} dark={dark_mode} {bg_style:?}/{strength:?}"),
+                            &p,
+                            worst_under,
+                            &mut failing,
+                        );
                     }
                 }
             }
