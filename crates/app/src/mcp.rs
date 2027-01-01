@@ -6,7 +6,8 @@ use std::time::{Duration, Instant};
 use serde_json::{Value, json};
 use zmodel::{ChannelId, ConversationKey, DraftText, UserId};
 use zstore::{
-    AccountIndex, AccountIndexEntry, AccountStore, IncomingDraft, SidebarSnapshot, account_db_path,
+    AccountIndex, AccountIndexEntry, AccountStore, IncomingDraft, McpPresenceGuard,
+    SidebarSnapshot, account_db_path,
 };
 
 use crate::host::{EMPTY_TOPIC_LABEL, conversation_link, conversation_of_link, current_epoch_ms};
@@ -15,6 +16,7 @@ const STATELESS_VERSION: &str = "2026-07-28";
 const HANDSHAKE_VERSIONS: [&str; 4] = ["2025-11-25", "2025-06-18", "2025-03-26", "2024-11-05"];
 const VERSION_KEY: &str = "io.modelcontextprotocol/protocolVersion";
 const SERVER_INFO_KEY: &str = "io.modelcontextprotocol/serverInfo";
+const CLIENT_INFO_KEY: &str = "io.modelcontextprotocol/clientInfo";
 const TOOL_LIST_LIFETIME_MS: u64 = 3_600_000;
 
 const PARSE_ERROR: i64 = -32700;
@@ -53,12 +55,19 @@ impl RpcError {
 }
 
 pub fn serve(data_dir: &Path, requests: impl BufRead, mut replies: impl Write) -> io::Result<()> {
+    let mut presence = match McpPresenceGuard::enter(data_dir, current_epoch_ms()) {
+        Ok(guard) => Some(guard),
+        Err(err) => {
+            tracing::debug!(error = %err, "could not record MCP presence");
+            None
+        }
+    };
     for line in requests.split(b'\n') {
         let line = line?;
         if line.trim_ascii().is_empty() {
             continue;
         }
-        if let Some(reply) = answer_line(data_dir, &line) {
+        if let Some(reply) = answer_line(data_dir, &line, presence.as_mut()) {
             writeln!(replies, "{reply}")?;
             replies.flush()?;
         }
@@ -66,13 +75,20 @@ pub fn serve(data_dir: &Path, requests: impl BufRead, mut replies: impl Write) -
     Ok(())
 }
 
-fn answer_line(data_dir: &Path, line: &[u8]) -> Option<Value> {
+fn answer_line(
+    data_dir: &Path,
+    line: &[u8],
+    mut presence: Option<&mut McpPresenceGuard>,
+) -> Option<Value> {
     match serde_json::from_slice::<Value>(line) {
         Ok(Value::Array(batch)) if !batch.is_empty() => {
-            let replies: Vec<Value> = batch.iter().filter_map(|m| answer(data_dir, m)).collect();
+            let replies: Vec<Value> = batch
+                .iter()
+                .filter_map(|m| answer(data_dir, m, presence.as_deref_mut()))
+                .collect();
             (!replies.is_empty()).then_some(Value::Array(replies))
         }
-        Ok(message) => answer(data_dir, &message),
+        Ok(message) => answer(data_dir, &message, presence),
         Err(_) => Some(error_reply(
             &Value::Null,
             RpcError::new(PARSE_ERROR, "The message is not valid JSON."),
@@ -80,7 +96,11 @@ fn answer_line(data_dir: &Path, line: &[u8]) -> Option<Value> {
     }
 }
 
-fn answer(data_dir: &Path, message: &Value) -> Option<Value> {
+fn answer(
+    data_dir: &Path,
+    message: &Value,
+    presence: Option<&mut McpPresenceGuard>,
+) -> Option<Value> {
     let is_response = message.get("result").is_some() || message.get("error").is_some();
     let method = message.get("method").and_then(Value::as_str);
     let id = match (message.get("id"), method) {
@@ -96,7 +116,7 @@ fn answer(data_dir: &Path, message: &Value) -> Option<Value> {
     };
     let params = message.get("params").unwrap_or(&Value::Null);
     Some(
-        match call_method(data_dir, method.unwrap_or_default(), params) {
+        match call_method(data_dir, method.unwrap_or_default(), params, presence) {
             Ok(result) => json!({"jsonrpc": "2.0", "id": id, "result": result}),
             Err(err) => error_reply(id, err),
         },
@@ -115,8 +135,38 @@ fn server_info() -> Value {
     json!({"name": "piluz", "title": "Piluz", "version": env!("CARGO_PKG_VERSION")})
 }
 
-fn call_method(data_dir: &Path, method: &str, params: &Value) -> Result<Value, RpcError> {
-    let stateless_version = params.get("_meta").and_then(|meta| meta.get(VERSION_KEY));
+fn record_client_info(
+    presence: Option<&mut McpPresenceGuard>,
+    client_info: Option<&Value>,
+    protocol_version: Option<&str>,
+) {
+    let Some(presence) = presence else {
+        return;
+    };
+    let name = client_info
+        .and_then(|c| c.get("name"))
+        .and_then(Value::as_str);
+    let title = client_info
+        .and_then(|c| c.get("title"))
+        .and_then(Value::as_str);
+    let version = client_info
+        .and_then(|c| c.get("version"))
+        .and_then(Value::as_str);
+    if (name.is_some() || title.is_some() || version.is_some() || protocol_version.is_some())
+        && let Err(err) = presence.set_client_info(name, title, version, protocol_version)
+    {
+        tracing::debug!(error = %err, "could not update MCP client presence");
+    }
+}
+
+fn call_method(
+    data_dir: &Path,
+    method: &str,
+    params: &Value,
+    mut presence: Option<&mut McpPresenceGuard>,
+) -> Result<Value, RpcError> {
+    let meta = params.get("_meta");
+    let stateless_version = meta.and_then(|meta| meta.get(VERSION_KEY));
     if let Some(requested) = stateless_version
         && requested != STATELESS_VERSION
     {
@@ -126,8 +176,18 @@ fn call_method(data_dir: &Path, method: &str, params: &Value) -> Result<Value, R
             data: Some(json!({"supported": [STATELESS_VERSION], "requested": requested})),
         });
     }
+    let meta_client = meta
+        .and_then(|m| m.get(CLIENT_INFO_KEY).or_else(|| m.get("clientInfo")))
+        .filter(|v| v.is_object());
+    if meta_client.is_some() || stateless_version.and_then(Value::as_str).is_some() {
+        record_client_info(
+            presence.as_deref_mut(),
+            meta_client,
+            stateless_version.and_then(Value::as_str),
+        );
+    }
     let (mut result, cacheable) = match method {
-        "initialize" => (initialize(params), false),
+        "initialize" => (initialize(params, presence), false),
         "server/discover" => (
             json!({
                 "supportedVersions": [STATELESS_VERSION],
@@ -138,7 +198,7 @@ fn call_method(data_dir: &Path, method: &str, params: &Value) -> Result<Value, R
         ),
         "ping" => (json!({}), false),
         "tools/list" => (json!({"tools": tools()}), true),
-        "tools/call" => (call_tool(data_dir, params)?, false),
+        "tools/call" => (call_tool(data_dir, params, presence)?, false),
         _ => {
             return Err(RpcError::new(
                 METHOD_NOT_FOUND,
@@ -157,12 +217,13 @@ fn call_method(data_dir: &Path, method: &str, params: &Value) -> Result<Value, R
     Ok(result)
 }
 
-fn initialize(params: &Value) -> Value {
+fn initialize(params: &Value, presence: Option<&mut McpPresenceGuard>) -> Value {
     let requested = params.get("protocolVersion").and_then(Value::as_str);
     let version = HANDSHAKE_VERSIONS
         .into_iter()
         .find(|version| Some(*version) == requested)
         .unwrap_or(HANDSHAKE_VERSIONS[0]);
+    record_client_info(presence, params.get("clientInfo"), Some(version));
     json!({
         "protocolVersion": version,
         "capabilities": {"tools": {}},
@@ -247,9 +308,22 @@ fn message_schema() -> Value {
     })
 }
 
-fn call_tool(data_dir: &Path, params: &Value) -> Result<Value, RpcError> {
+fn call_tool(
+    data_dir: &Path,
+    params: &Value,
+    presence: Option<&mut McpPresenceGuard>,
+) -> Result<Value, RpcError> {
     let arguments = params.get("arguments").unwrap_or(&Value::Null);
-    let outcome = match params.get("name").and_then(Value::as_str) {
+    let tool_name = params.get("name").and_then(Value::as_str);
+    if let (Some(presence), Some(name)) = (
+        presence,
+        tool_name
+            .filter(|name| matches!(*name, "find_conversations" | "save_draft" | "send_message")),
+    ) && let Err(err) = presence.set_last_tool(name, current_epoch_ms())
+    {
+        tracing::debug!(error = %err, "could not record MCP tool call");
+    }
+    let outcome = match tool_name {
         Some("find_conversations") => find_conversations(data_dir, arguments),
         Some("save_draft") => save_draft(data_dir, arguments),
         Some("send_message") => send_message(data_dir, arguments, WAIT_FOR_PILUZ_TO_TAKE_A_MESSAGE),
@@ -692,7 +766,7 @@ mod tests {
 
     #[test]
     fn a_handshake_client_gets_its_version_or_the_newest_one() -> TestResult {
-        let nowhere = Path::new("unused");
+        let data = tempfile::tempdir()?;
         for (asked, answered) in HANDSHAKE_VERSIONS
             .map(|version| (version, version))
             .into_iter()
@@ -701,13 +775,13 @@ mod tests {
             let params = json!({"protocolVersion": asked, "capabilities": {}});
             let request =
                 json!({"jsonrpc": "2.0", "id": "a", "method": "initialize", "params": params});
-            let reply = ask(nowhere, &request)?;
+            let reply = ask(data.path(), &request)?;
             assert_eq!(reply["id"], "a");
             assert_eq!(reply["result"]["protocolVersion"], answered);
             assert_eq!(reply["result"]["serverInfo"]["name"], "piluz");
         }
         let list = json!({"jsonrpc": "2.0", "id": 2, "method": "tools/list"});
-        let result = &ask(nowhere, &list)?["result"];
+        let result = &ask(data.path(), &list)?["result"];
         assert_eq!(result["tools"].as_array().map(Vec::len), Some(3));
         assert!(result.get("resultType").is_none());
         Ok(())
@@ -715,19 +789,19 @@ mod tests {
 
     #[test]
     fn a_stateless_client_needs_no_handshake() -> TestResult {
-        let nowhere = Path::new("unused");
+        let data = tempfile::tempdir()?;
         let request = |method: &str, version: &str| {
             let params = json!({"_meta": {VERSION_KEY: version}});
             json!({"jsonrpc": "2.0", "id": 7, "method": method, "params": params})
         };
         for method in ["server/discover", "tools/list"] {
-            let result = &ask(nowhere, &request(method, STATELESS_VERSION))?["result"];
+            let result = &ask(data.path(), &request(method, STATELESS_VERSION))?["result"];
             assert_eq!(result["resultType"], "complete");
             assert_eq!(result["cacheScope"], "public");
             assert!(result["ttlMs"].is_u64());
             assert_eq!(result["_meta"][SERVER_INFO_KEY]["name"], "piluz");
         }
-        let error = &ask(nowhere, &request("tools/list", "1900-01-01"))?["error"];
+        let error = &ask(data.path(), &request("tools/list", "1900-01-01"))?["error"];
         assert_eq!(error["code"], UNSUPPORTED_PROTOCOL_VERSION);
         assert_eq!(error["data"]["requested"], "1900-01-01");
         assert_eq!(error["data"]["supported"], json!([STATELESS_VERSION]));
@@ -736,6 +810,7 @@ mod tests {
 
     #[test]
     fn only_requests_are_answered_and_a_bad_line_does_not_end_the_session() -> TestResult {
+        let data = tempfile::tempdir()?;
         let lines = [
             r#"{"jsonrpc":"2.0","method":"notifications/initialized"}"#,
             "",
@@ -747,11 +822,7 @@ mod tests {
             r#"[{"jsonrpc":"2.0","id":7,"method":"ping"},{"jsonrpc":"2.0","method":"x"}]"#,
         ];
         let mut replies = Vec::new();
-        serve(
-            Path::new("unused"),
-            lines.join("\n").as_bytes(),
-            &mut replies,
-        )?;
+        serve(data.path(), lines.join("\n").as_bytes(), &mut replies)?;
         let replies: Vec<Value> = String::from_utf8(replies)?
             .lines()
             .map(serde_json::from_str)
@@ -955,6 +1026,92 @@ mod tests {
         let data = tempfile::tempdir()?;
         let (is_error, text) = call(data.path(), "find_conversations", json!({}))?;
         assert!(is_error && text.contains("sign in"), "{text}");
+        Ok(())
+    }
+
+    #[test]
+    fn presence_tracks_handshake_stateless_and_last_tool_without_message_leaks() -> TestResult {
+        let data = signed_in()?;
+        let mut guard = McpPresenceGuard::enter(data.path(), 1_700_000_000_000)?;
+
+        let init = json!({
+            "jsonrpc": "2.0",
+            "id": 1,
+            "method": "initialize",
+            "params": {
+                "protocolVersion": "2025-11-25",
+                "capabilities": {},
+                "clientInfo": {
+                    "name": "claude-code",
+                    "title": "Claude Code",
+                    "version": "1.2.3"
+                }
+            }
+        });
+        let reply = answer_line(data.path(), init.to_string().as_bytes(), Some(&mut guard));
+        assert!(reply.is_some());
+
+        let draft = json!({
+            "jsonrpc": "2.0",
+            "id": 2,
+            "method": "tools/call",
+            "params": {
+                "name": "save_draft",
+                "arguments": {
+                    "conversation": "piluz://conversation/acct-a/channel/5/topic/Welcome",
+                    "text": "Secret draft message body"
+                }
+            }
+        });
+        let _ = answer_line(data.path(), draft.to_string().as_bytes(), Some(&mut guard));
+
+        let active = zstore::list_active_mcp_clients(data.path())?;
+        assert_eq!(active.len(), 1);
+        assert_eq!(active[0].display_name(), Some("Claude Code"));
+        assert_eq!(active[0].client_name.as_deref(), Some("claude-code"));
+        assert_eq!(active[0].client_version.as_deref(), Some("1.2.3"));
+        assert_eq!(active[0].protocol_version.as_deref(), Some("2025-11-25"));
+        assert_eq!(active[0].last_tool.as_deref(), Some("save_draft"));
+        let json_on_disk = std::fs::read_to_string(
+            data.path()
+                .join("mcp-clients")
+                .join(format!("{}.json", active[0].session_id)),
+        )?;
+        assert!(!json_on_disk.contains("Secret draft"), "{json_on_disk}");
+        assert!(!json_on_disk.contains("Welcome"), "{json_on_disk}");
+        drop(guard);
+        assert!(zstore::list_active_mcp_clients(data.path())?.is_empty());
+
+        let mut stateless = McpPresenceGuard::enter(data.path(), 1_700_000_000_001)?;
+        let list = json!({
+            "jsonrpc": "2.0",
+            "id": 3,
+            "method": "tools/list",
+            "params": {
+                "_meta": {
+                    VERSION_KEY: STATELESS_VERSION,
+                    CLIENT_INFO_KEY: {
+                        "name": "codex",
+                        "version": "0.9.0"
+                    }
+                }
+            }
+        });
+        let _ = answer_line(
+            data.path(),
+            list.to_string().as_bytes(),
+            Some(&mut stateless),
+        );
+        let active = zstore::list_active_mcp_clients(data.path())?;
+        assert_eq!(active.len(), 1);
+        assert_eq!(active[0].client_name.as_deref(), Some("codex"));
+        assert_eq!(active[0].client_version.as_deref(), Some("0.9.0"));
+        assert_eq!(
+            active[0].protocol_version.as_deref(),
+            Some(STATELESS_VERSION)
+        );
+        drop(stateless);
+        assert!(zstore::list_active_mcp_clients(data.path())?.is_empty());
         Ok(())
     }
 }

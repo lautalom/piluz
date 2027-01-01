@@ -15,7 +15,10 @@ use zmodel::{
     TypingEntry, UserId, UserPresence, UserSummary, WidgetView,
 };
 
-use crate::{ChannelBrowserState, PiluzViewState, SignInPrompt, SignInReason, SsoMethodItem};
+use crate::{
+    ChannelBrowserState, McpBarVariant, McpClientStatus, McpPanelState, PiluzViewState,
+    SignInPrompt, SignInReason, SsoMethodItem,
+};
 
 /// The demo Organization's URL; every relative URL in the demo HTML resolves against it.
 pub const DEMO_REALM: &str = "https://chat.zune.test/";
@@ -958,6 +961,47 @@ impl PiluzViewState {
         .to_vec();
         view.login.sso_checked_url = Some("https://chat.example.org".to_owned());
         view.shared.zulip_scheme.owned_by_other = true;
+        view
+    }
+
+    /// Demo MCP state for comparing the three indicator, hover, and click variants.
+    pub fn demo_mcp_scene(
+        variant: McpBarVariant,
+        connected: bool,
+        hover: bool,
+        click: bool,
+    ) -> Self {
+        let mut view = Self::demo_daily_driver();
+        view.shared.mcp_variant = variant;
+        view.shared.mcp_binary_path = "/usr/local/bin/piluz".to_owned();
+        view.shared.mcp_clients = if connected {
+            vec![
+                McpClientStatus {
+                    session_id: "demo-claude".to_owned(),
+                    name: Some("Claude Code".to_owned()),
+                    version: Some("2.1.4".to_owned()),
+                    protocol_version: Some("2025-11-25".to_owned()),
+                    connected_at_unix_ms: (DEMO_NOW_SECS - 14 * 60) * 1000,
+                    last_tool: Some("save_draft".to_owned()),
+                },
+                McpClientStatus {
+                    session_id: "demo-codex".to_owned(),
+                    name: Some("Codex".to_owned()),
+                    version: Some("0.19.0".to_owned()),
+                    protocol_version: Some("2026-07-28".to_owned()),
+                    connected_at_unix_ms: (DEMO_NOW_SECS - 4 * 60) * 1000,
+                    last_tool: Some("find_conversations".to_owned()),
+                },
+            ]
+        } else {
+            Vec::new()
+        };
+        view.mcp_hover_open = hover && !click;
+        if click {
+            view.open_overlay(crate::overlay::ActiveOverlay::McpPanel(
+                McpPanelState::default(),
+            ));
+        }
         view
     }
 }

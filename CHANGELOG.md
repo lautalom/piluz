@@ -4,6 +4,15 @@ Changes to Piluz are listed here. The format follows [Keep a Changelog](https://
 
 ## [Unreleased]
 
+### Added
+
+- MCP status indicator in the bottom status bar showing connected `piluz --mcp` AI agents (from `initialize` `clientInfo` or stateless `2026-07-28` `_meta`), with hover and keyboard-focus details (name, version, connected time, last tool used) and a setup view (`Cmd/Ctrl+Shift+M` or click) with copyable commands using the running binary's path for Claude Code, Codex, opencode, Antigravity, and other stdio MCP clients.
+- Owner-only per-process MCP presence records under `<data_dir>/mcp-clients/` guarded by `File::try_lock()` so crashed sessions are detected and cleaned up automatically.
+
+### Changed
+
+- The bottom status bar now remains shown once signed in with a quiet MCP indicator so setup help stays reachable when no agent is connected; connection and update notices still appear only on exception.
+
 ## [0.17.0] - 2027-01-01
 
 ### Added

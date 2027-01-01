@@ -1,5 +1,5 @@
 //! The Organization switcher, the Channel menu, the message actions that show on demand, and the
-//! status bar that is drawn only while something is wrong.
+//! quiet status bar whose connection and update items appear only on exception.
 
 use rune::{Key, KeyEvent, Mods, Runtime, TextEdit};
 use zmodel::{AccountId, ChannelId, ConnectionState, UiAction};
@@ -619,11 +619,17 @@ fn message_actions_show_on_hover_keyboard_selection_and_touch() {
 }
 
 #[test]
-fn a_healthy_window_has_no_status_bar_and_each_exception_draws_one() {
+fn a_healthy_window_shows_only_the_quiet_mcp_indicator_and_each_exception_draws_in_the_bar() {
     let mut v = PiluzViewState::demo_daily_driver();
     v.status.connection = ConnectionState::Connected;
     for size in [SHORT, NARROW, TILED] {
-        assert!(!shown(&sized(v.clone(), size), "status-bar"), "{size:?}");
+        let rt = sized(v.clone(), size);
+        assert!(shown(&rt, "status-bar/mcp-indicator"), "{size:?}");
+        assert!(!shown(&rt, "status-bar/connection"), "{size:?}");
+        assert!(
+            !shown(&rt, "status-bar/status-right/update-available"),
+            "{size:?}"
+        );
     }
 
     for (connection, label) in [

@@ -13,6 +13,7 @@
 
 mod incoming;
 mod index;
+mod mcp_presence;
 mod media;
 mod outbox;
 mod private;
@@ -36,6 +37,7 @@ pub use incoming::{
     read_incoming_draft, remove_incoming_drafts_of, set_aside_incoming_draft,
 };
 pub use index::{AccountIndex, AccountIndexEntry};
+pub use mcp_presence::{McpClientRecord, McpPresenceGuard, list_active_mcp_clients};
 pub use media::{DEFAULT_MEDIA_CAPACITY_BYTES, MediaCache};
 pub use outbox::{OUTBOX_SCHEMA_VERSION, OutboxStore};
 pub use settings::{

@@ -50,6 +50,8 @@ pub(crate) enum ShortcutKeys {
     OrgChord,
     /// `Ctrl+Shift+O / o`, with the localized names of Ctrl and Shift.
     Switcher,
+    /// `Ctrl+Shift+M`, with the localized names of Ctrl and Shift.
+    Mcp,
     Command(&'static str),
     /// The localized name of Enter.
     Enter,
@@ -82,6 +84,10 @@ pub(crate) const SHORTCUTS: &[(ShortcutKeys, rune_i18n::Key)] = &[
     (
         ShortcutKeys::Switcher,
         rune_i18n::Key::named(KEYS, "shortcut.org_switcher"),
+    ),
+    (
+        ShortcutKeys::Mcp,
+        rune_i18n::Key::named(KEYS, "shortcut.mcp"),
     ),
     (
         ShortcutKeys::Command("K"),
@@ -272,6 +278,10 @@ fn escape(v: &mut PiluzViewState, tx: &mut Tx) -> bool {
         v.close_overlay();
         return true;
     }
+    if v.mcp_hover_open {
+        v.mcp_hover_open = false;
+        return true;
+    }
     if v.login.open {
         // As Cancel does. Without an Organization there is nothing to go back to.
         let can_cancel = !v.organizations.is_empty();
@@ -362,6 +372,10 @@ pub(crate) fn handle_global_chord(
     }
     if is_switcher_chord(ev) {
         toggle_org_switcher(v, tx, true);
+        return Some(true);
+    }
+    if crate::mcp_status::is_mcp_chord(ev) && v.status.has_accounts && !v.login.open {
+        crate::mcp_status::toggle_mcp_panel(v, tx, true);
         return Some(true);
     }
     let plain_command = !(ev.mods.alt || ev.mods.shift);

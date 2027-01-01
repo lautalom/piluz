@@ -71,6 +71,7 @@ const DEFAULT_SEEN_DEBOUNCE: Duration = Duration::from_millis(500);
 /// Shown in a notification title for Zulip's empty "general chat" Topic.
 pub(crate) const EMPTY_TOPIC_LABEL: &str = "general chat";
 const INCOMING_DRAFTS_CHECK_INTERVAL: Duration = Duration::from_secs(2);
+const MCP_CLIENTS_CHECK_INTERVAL: Duration = Duration::from_secs(1);
 /// How often the host checks who has gone idle or offline by saying nothing.
 const DEFAULT_PRESENCE_CHECK_INTERVAL: Duration = Duration::from_secs(60);
 /// Longest typing wakeup timer. A later expiry is re-armed by the poll after the wakeup.
@@ -119,6 +120,8 @@ enum HostEvent {
     /// Text typed into a notification, from the notification reply handler.
     NotificationReplied(NotificationReply),
     DraftsWaiting,
+    /// Active `piluz --mcp` sessions changed on disk.
+    McpClientsChanged(Vec<zui::McpClientStatus>),
     /// The sign-in methods of a checked server.
     SsoChecked(SsoChecked),
     /// The `zulip://` handler after a change or the startup look.
@@ -803,12 +806,115 @@ async fn announce_incoming_drafts(
     }
 }
 
+async fn announce_mcp_clients(
+    data_dir: PathBuf,
+    initial: Vec<zui::McpClientStatus>,
+    events: mpsc::UnboundedSender<HostEvent>,
+    waker: Option<Waker>,
+) {
+    let mut last = initial;
+    let mut checks = tokio::time::interval(MCP_CLIENTS_CHECK_INTERVAL);
+    loop {
+        checks.tick().await;
+        let scan_dir = data_dir.clone();
+        let clients = match tokio::task::spawn_blocking(move || {
+            zstore::list_active_mcp_clients(&scan_dir).map(project_mcp_clients)
+        })
+        .await
+        {
+            Ok(Ok(clients)) => clients,
+            Ok(Err(err)) => {
+                tracing::debug!(error = %err, "could not list active MCP clients");
+                continue;
+            }
+            Err(err) => {
+                tracing::debug!(error = %err, "MCP presence scan task failed");
+                continue;
+            }
+        };
+        if last != clients {
+            last = clients.clone();
+            send_event(&events, &waker, HostEvent::McpClientsChanged(clients));
+        }
+    }
+}
+
+fn current_piluz_binary_path() -> String {
+    let exe = std::env::current_exe().ok();
+    #[cfg(target_os = "linux")]
+    {
+        let appdir = std::env::var_os("APPDIR");
+        let appimage = std::env::var_os("APPIMAGE");
+        resolve_piluz_binary_path(exe.as_deref(), appdir.as_deref(), appimage.as_deref())
+    }
+    #[cfg(not(target_os = "linux"))]
+    resolve_piluz_binary_path(exe.as_deref(), cfg!(target_os = "macos"))
+}
+
+#[cfg(target_os = "linux")]
+fn resolve_piluz_binary_path(
+    exe: Option<&Path>,
+    appdir: Option<&std::ffi::OsStr>,
+    appimage: Option<&std::ffi::OsStr>,
+) -> String {
+    // Only use `$APPIMAGE` when this binary actually runs inside the matching mounted `$APPDIR`
+    // (programs launched from an AppImage inherit `$APPDIR`/`$APPIMAGE` into child processes).
+    if let (Some(appdir), Some(appimage)) = (appdir, appimage) {
+        let mounted = Path::new(appdir);
+        let image = Path::new(appimage);
+        if mounted.is_absolute()
+            && mounted.parent().is_some()
+            && exe.is_some_and(|p| p.starts_with(mounted))
+            && image.is_absolute()
+            && let Some(s) = image.to_str().filter(|s| !s.is_empty())
+        {
+            return s.to_owned();
+        }
+    }
+    exe_path_string(exe, false)
+}
+
+#[cfg(not(target_os = "linux"))]
+fn resolve_piluz_binary_path(exe: Option<&Path>, macos: bool) -> String {
+    exe_path_string(exe, macos)
+}
+
+fn exe_path_string(exe: Option<&Path>, macos: bool) -> String {
+    let Some(s) = exe.and_then(|p| p.to_str()).filter(|s| !s.is_empty()) else {
+        return "piluz".to_owned();
+    };
+    // Avoid persisting a single-launch Gatekeeper App Translocation path on macOS.
+    if macos && s.contains("/AppTranslocation/") {
+        return "/Applications/Piluz.app/Contents/MacOS/piluz".to_owned();
+    }
+    s.to_owned()
+}
+
+fn project_mcp_clients(records: Vec<zstore::McpClientRecord>) -> Vec<zui::McpClientStatus> {
+    records
+        .into_iter()
+        .map(|r| {
+            let name = r.display_name().map(ToOwned::to_owned);
+            zui::McpClientStatus {
+                session_id: r.session_id,
+                name,
+                version: r.client_version,
+                protocol_version: r.protocol_version,
+                connected_at_unix_ms: r.connected_at_unix_ms,
+                last_tool: r.last_tool,
+            }
+        })
+        .collect()
+}
+
 impl AppHost {
     fn empty(data_dir: Option<PathBuf>, secret_store: Arc<dyn SecretStore>) -> Self {
         let (events_tx, events_rx) = mpsc::unbounded_channel();
+        let mut view = PiluzViewState::default();
+        view.shared.mcp_binary_path = current_piluz_binary_path();
         Self {
             app_state: AppState::default(),
-            view: PiluzViewState::default(),
+            view,
             window: None,
             secondary_windows: BTreeMap::new(),
             closing_window: None,
@@ -958,6 +1064,7 @@ impl AppHost {
                 tracing::warn!(error = %err, "no data directory; nothing is saved");
                 let mut host = Self::empty(None, secret_store);
                 host.view = PiluzViewState::from_app_state(&host.app_state);
+                host.view.shared.mcp_binary_path = current_piluz_binary_path();
                 host.view.open_login_if_empty();
                 host
             }
@@ -1316,8 +1423,18 @@ impl AppHost {
         });
         self.signals_tx = Some(signals_tx);
         if let Some(data_dir) = self.vault.data_dir().map(Path::to_path_buf) {
+            let initial_mcp = zstore::list_active_mcp_clients(&data_dir)
+                .map(project_mcp_clients)
+                .unwrap_or_default();
+            self.view.shared.mcp_clients = initial_mcp.clone();
             runtime.spawn(announce_incoming_drafts(
+                data_dir.clone(),
+                self.events_tx.clone(),
+                self.waker.clone(),
+            ));
+            runtime.spawn(announce_mcp_clients(
                 data_dir,
+                initial_mcp,
                 self.events_tx.clone(),
                 self.waker.clone(),
             ));
@@ -1812,6 +1929,15 @@ impl AppHost {
                 false
             }
             HostEvent::DraftsWaiting => self.take_incoming_drafts(),
+            HostEvent::McpClientsChanged(clients) => {
+                if self.view.shared.mcp_clients != clients {
+                    self.view.shared.mcp_clients = clients;
+                    self.share_with_windows();
+                    true
+                } else {
+                    false
+                }
+            }
             HostEvent::SsoChecked(checked) => {
                 self.on_sso_checked(checked);
                 true
@@ -4397,6 +4523,83 @@ pub(crate) mod tests {
         }
         assert!(zstore::incoming_draft_files(&data_dir)?.is_empty());
         Ok(())
+    }
+
+    #[test]
+    fn a_running_host_tracks_connected_mcp_clients_and_removes_them_on_exit()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let mut m = media_host()?;
+        let data_dir = m
+            .host
+            .vault
+            .data_dir()
+            .map(Path::to_path_buf)
+            .unwrap_or_default();
+        assert!(m.host.view.shared.mcp_clients.is_empty());
+        let mut guard = zstore::McpPresenceGuard::enter(&data_dir, current_epoch_ms())?;
+        guard.set_client_info(
+            Some("claude-code"),
+            Some("Claude Code"),
+            Some("2.0.0"),
+            Some("2025-11-25"),
+        )?;
+        guard.set_last_tool("save_draft", current_epoch_ms())?;
+
+        let deadline = Instant::now() + Duration::from_secs(30);
+        while m.host.view.shared.mcp_clients.is_empty() {
+            assert!(Instant::now() < deadline, "MCP client was not noticed");
+            m.host.poll_once();
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        let client = &m.host.view.shared.mcp_clients[0];
+        assert_eq!(client.name.as_deref(), Some("Claude Code"));
+        assert_eq!(client.version.as_deref(), Some("2.0.0"));
+        assert_eq!(client.last_tool.as_deref(), Some("save_draft"));
+
+        drop(guard);
+        let deadline = Instant::now() + Duration::from_secs(30);
+        while !m.host.view.shared.mcp_clients.is_empty() {
+            assert!(Instant::now() < deadline, "MCP client removal not noticed");
+            m.host.poll_once();
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        Ok(())
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn resolves_appimage_binary_path_only_inside_its_appdir() {
+        use std::ffi::OsStr;
+        assert_eq!(
+            resolve_piluz_binary_path(
+                Some(Path::new("/tmp/.mount_Piluz123/usr/bin/piluz")),
+                Some(OsStr::new("/tmp/.mount_Piluz123")),
+                Some(OsStr::new("/home/alice/Applications/Piluz.AppImage")),
+            ),
+            "/home/alice/Applications/Piluz.AppImage"
+        );
+        // Inherited $APPIMAGE from a parent process is ignored for a separate binary.
+        assert_eq!(
+            resolve_piluz_binary_path(
+                Some(Path::new("/usr/local/bin/piluz")),
+                Some(OsStr::new("/tmp/.mount_Other123")),
+                Some(OsStr::new("/home/alice/Applications/Other.AppImage")),
+            ),
+            "/usr/local/bin/piluz"
+        );
+    }
+
+    #[test]
+    fn avoids_persisting_translocated_macos_path() {
+        assert_eq!(
+            exe_path_string(
+                Some(Path::new(
+                    "/private/var/folders/xx/abc/T/AppTranslocation/1234/d/Piluz.app/Contents/MacOS/piluz"
+                )),
+                true,
+            ),
+            "/Applications/Piluz.app/Contents/MacOS/piluz"
+        );
     }
 
     #[test]

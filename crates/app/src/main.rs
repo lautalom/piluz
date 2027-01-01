@@ -426,6 +426,116 @@ fn main() {
         ("login", AppHost::show_login),
         ("login-sso", AppHost::show_demo_login_sso),
         ("m5-rtl", AppHost::show_demo_rtl),
+        ("mcp-v1-empty", |h| {
+            h.load_demo_scene(
+                Some(zui::demo_daily_driver_app_state()),
+                zui::PiluzViewState::demo_mcp_scene(
+                    zui::McpBarVariant::PillPopover,
+                    false,
+                    false,
+                    false,
+                ),
+            );
+        }),
+        ("mcp-v1", |h| {
+            h.load_demo_scene(
+                Some(zui::demo_daily_driver_app_state()),
+                zui::PiluzViewState::demo_mcp_scene(
+                    zui::McpBarVariant::PillPopover,
+                    true,
+                    false,
+                    false,
+                ),
+            );
+        }),
+        ("mcp-v1-hover", |h| {
+            h.load_demo_scene(
+                Some(zui::demo_daily_driver_app_state()),
+                zui::PiluzViewState::demo_mcp_scene(
+                    zui::McpBarVariant::PillPopover,
+                    true,
+                    true,
+                    false,
+                ),
+            );
+        }),
+        ("mcp-v1-click", |h| {
+            h.load_demo_scene(
+                Some(zui::demo_daily_driver_app_state()),
+                zui::PiluzViewState::demo_mcp_scene(
+                    zui::McpBarVariant::PillPopover,
+                    true,
+                    false,
+                    true,
+                ),
+            );
+        }),
+        ("mcp-v2", |h| {
+            h.load_demo_scene(
+                Some(zui::demo_daily_driver_app_state()),
+                zui::PiluzViewState::demo_mcp_scene(
+                    zui::McpBarVariant::InlineBarModal,
+                    true,
+                    false,
+                    false,
+                ),
+            );
+        }),
+        ("mcp-v2-hover", |h| {
+            h.load_demo_scene(
+                Some(zui::demo_daily_driver_app_state()),
+                zui::PiluzViewState::demo_mcp_scene(
+                    zui::McpBarVariant::InlineBarModal,
+                    true,
+                    true,
+                    false,
+                ),
+            );
+        }),
+        ("mcp-v2-click", |h| {
+            h.load_demo_scene(
+                Some(zui::demo_daily_driver_app_state()),
+                zui::PiluzViewState::demo_mcp_scene(
+                    zui::McpBarVariant::InlineBarModal,
+                    true,
+                    false,
+                    true,
+                ),
+            );
+        }),
+        ("mcp-v3", |h| {
+            h.load_demo_scene(
+                Some(zui::demo_daily_driver_app_state()),
+                zui::PiluzViewState::demo_mcp_scene(
+                    zui::McpBarVariant::StripDrawer,
+                    true,
+                    false,
+                    false,
+                ),
+            );
+        }),
+        ("mcp-v3-hover", |h| {
+            h.load_demo_scene(
+                Some(zui::demo_daily_driver_app_state()),
+                zui::PiluzViewState::demo_mcp_scene(
+                    zui::McpBarVariant::StripDrawer,
+                    true,
+                    true,
+                    false,
+                ),
+            );
+        }),
+        ("mcp-v3-click", |h| {
+            h.load_demo_scene(
+                Some(zui::demo_daily_driver_app_state()),
+                zui::PiluzViewState::demo_mcp_scene(
+                    zui::McpBarVariant::StripDrawer,
+                    true,
+                    false,
+                    true,
+                ),
+            );
+        }),
     ];
     #[cfg(not(any(debug_assertions, feature = "scenes")))]
     let scenes: &[Scene] = &[];

@@ -3239,7 +3239,7 @@ mod write {
     #[test]
     fn status_banners_show_and_act() {
         let mut live = Live::new(demo_app_state());
-        assert!(live.rt.find("status-bar").is_none());
+        assert!(live.rt.find("status-bar/connection").is_none());
         live.change(|acct| {
             acct.send_state = SendState::Failed {
                 key: open_key(),
@@ -3271,7 +3271,7 @@ mod write {
         live.change(|acct| acct.upload_state = UploadState::Uploading);
         assert!(live.rt.find("upload-status").is_some());
         live.change(|acct| acct.connection = ConnectionState::Connected);
-        assert!(live.rt.find("status-bar").is_none());
+        assert!(live.rt.find("status-bar/connection").is_none());
     }
 
     #[test]

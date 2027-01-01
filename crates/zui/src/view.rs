@@ -112,6 +112,8 @@ pub fn view<S: HasViewState>(state: &S, cx: &mut Cx<S>) -> El {
     let settings = settings_dialog::<S>(&p, v);
     let settings_menu = frequency_menu::<S>(&p, v);
     let fonts_menu = font_family_menu::<S>(&p, v);
+    let mcp_hover = crate::mcp_status::mcp_hover_overlay(&p, v);
+    let mcp_panel = crate::mcp_status::mcp_panel::<S>(&p, v);
     let window = col()
         .key("window")
         .role("window")
@@ -167,6 +169,8 @@ pub fn view<S: HasViewState>(state: &S, cx: &mut Cx<S>) -> El {
         .children(fonts_menu)
         .children(help)
         .children(image)
+        .children(mcp_hover)
+        .children(mcp_panel)
 }
 
 pub(crate) fn push_action<S: HasViewState>(action: UiAction) -> impl Fn(&mut S) + 'static {
@@ -2111,24 +2115,28 @@ fn update_error<S: HasViewState>(p: &Palette, v: &PiluzViewState) -> Option<El> 
     )
 }
 
-/// Drawn only while there is something to say: the connection is lost, or an update waits for
-/// someone who is signed in. A refused sign-in has its own banner, over the composer.
+/// Shown once signed in (outside the login form) so the quiet MCP indicator and setup help stay
+/// reachable even when the connection is healthy and no update is waiting. A refused sign-in keeps
+/// its banner over the composer and leaves the connection label out of this bar.
 fn status_bar<S: HasViewState>(p: &Palette, v: &PiluzViewState) -> Option<El> {
     use zmodel::ConnectionState;
     let tr = v.tr();
     let status = &v.status;
-    let lost = status.has_accounts
-        && status.connection != ConnectionState::Connected
-        && composer::sign_in_prompt(v).is_none();
+    if !status.has_accounts || v.login.open {
+        return None;
+    }
+    let lost =
+        status.connection != ConnectionState::Connected && composer::sign_in_prompt(v).is_none();
     let update = announced_update(v);
     let label = match update {
         _ if lost => status.label_tr(tr),
         Some(update) => t!(tr, "status.update", version = update.version),
-        None => return None,
+        None => t!(tr, "mcp.label").to_owned(),
     };
     let notes = update.and_then(|u| update_notes_button::<S>(p, tr, u));
     let cancel = update.and_then(|u| update_cancel_button::<S>(p, tr, u));
     let update = update.map(|u| update_button::<S>(p, tr, u));
+    let mcp = crate::mcp_status::mcp_indicator::<S>(p, v);
     let connection = lost.then(|| {
         let dot = match status.connection {
             ConnectionState::Connecting | ConnectionState::Backoff { .. } => p.warning,
@@ -2168,6 +2176,7 @@ fn status_bar<S: HasViewState>(p: &Palette, v: &PiluzViewState) -> Option<El> {
             .fill(p.pane_sidebar)
             .border_sides([1.0, 0.0, 0.0, 0.0], p.hairline)
             .children(connection)
+            .child(mcp)
             .child(
                 row()
                     .key("status-right")

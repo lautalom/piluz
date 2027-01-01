@@ -139,8 +139,20 @@ pub(crate) fn prepare_database(_path: &Path) -> io::Result<()> {
 /// Replaces `path` with `bytes`: writes an owner-only temporary file next to it, syncs it, and
 /// renames it over `path`. On failure the temporary file is removed and `path` stays as it was.
 pub(crate) fn write_atomic(path: &Path, bytes: &[u8]) -> io::Result<()> {
+    write_atomic_inner(path, bytes, true)
+}
+
+/// Replaces `path` with `bytes` atomically without flushing (`sync_all`), for ephemeral
+/// per-process files that do not require durability across power loss.
+pub(crate) fn write_atomic_nosync(path: &Path, bytes: &[u8]) -> io::Result<()> {
+    write_atomic_inner(path, bytes, false)
+}
+
+fn write_atomic_inner(path: &Path, bytes: &[u8], sync: bool) -> io::Result<()> {
     let (temp, mut file) = create_temp(path)?;
-    let written = file.write_all(bytes).and_then(|()| file.sync_all());
+    let written = file
+        .write_all(bytes)
+        .and_then(|()| if sync { file.sync_all() } else { Ok(()) });
     drop(file);
     let result = written.and_then(|()| fs::rename(&temp, path));
     if result.is_err() {

@@ -130,11 +130,11 @@ fn every_view_asks_for_the_missing_sign_in_once_at_every_width() {
 }
 
 #[test]
-fn a_missing_sign_in_is_said_once_and_without_a_status_bar() {
+fn a_missing_sign_in_is_said_once_and_without_a_connection_status() {
     let view = || ActiveView::CombinedFeed;
     let mut rt = sized(signed_out(view(), SignInReason::MissingCredentials), WIDE);
     assert!(has(&rt, "signed-out"));
-    assert!(!has(&rt, "status-bar"), "the banner says it");
+    assert!(!has(&rt, "status-bar/connection"), "the banner says it");
     let dot = |rt: &mut Window| {
         let paint = rt.frame_snapshot(1.0 / 60.0).snapshot.commands;
         let elements = rt.elements();
