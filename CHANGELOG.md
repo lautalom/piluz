@@ -4,6 +4,8 @@ Changes to Piluz are listed here. The format follows [Keep a Changelog](https://
 
 ## [Unreleased]
 
+## [0.20.0] - 2027-01-01
+
 ### Added
 
 - Three more Channel indicator styles in Settings → Appearance: text only, a color square, and a tinted card. A card has the Channel's color behind its header and a softer tint behind its Topics, and its text keeps WCAG 2.2 AA contrast in every theme and over `Subtle` and `Balanced` window backgrounds.
