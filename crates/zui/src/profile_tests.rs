@@ -13,7 +13,7 @@ use crate::layout_tests::{
     SHORT, TILED, assert_apart, assert_audit_clean, element, press, settle, show, sized, within,
 };
 use crate::profile::PROFILE_AVATAR_SIZE;
-use crate::{PiluzViewState, demo_channels_app_state};
+use crate::{MediaSlot, PiluzViewState, demo_channels_app_state};
 
 type Window = Runtime<PiluzViewState>;
 
@@ -391,4 +391,13 @@ fn the_profile_picture_preview_is_enlarged_and_beside_user_controls() {
             assert_audit_clean(&rt, &what);
         }
     }
+}
+
+#[test]
+fn avatar_decode_slot_covers_profile_preview_size() {
+    let slot = MediaSlot::Avatar.max_pt();
+    assert!(
+        slot[0] >= PROFILE_AVATAR_SIZE && slot[1] >= PROFILE_AVATAR_SIZE,
+        "MediaSlot::Avatar {slot:?} should cover PROFILE_AVATAR_SIZE ({PROFILE_AVATAR_SIZE})"
+    );
 }

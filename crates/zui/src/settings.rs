@@ -485,15 +485,20 @@ pub(crate) fn choice(p: &Palette, key: String, name: &'static str, on: bool) -> 
         )
 }
 
-/// A row of [`choice`]s under the accessible name `label`.
-pub(crate) fn choices(key: &'static str, label: &'static str) -> El {
+/// A row of [`choice`]s that sizes to its contents and wraps within the row it shares.
+fn inline_choices(key: &'static str, label: &'static str) -> El {
     row()
         .key(key)
         .role("radiogroup")
         .label(label)
-        .w_full()
+        .max_w_full()
         .flex_wrap()
         .gap(6.0)
+}
+
+/// A full-width row of [`choice`]s under the accessible name `label`.
+pub(crate) fn choices(key: &'static str, label: &'static str) -> El {
+    inline_choices(key, label).w_full()
 }
 
 /// One language to pick. `locale` is `None` for the system's.
@@ -1428,7 +1433,7 @@ fn theme_preset_section<S: HasViewState>(p: &Palette, v: &PiluzViewState) -> El 
     let tr = v.tr();
     let label = t!(tr, "settings.theme_preset");
     let current = v.shared.prefs.theme_preset;
-    let card_width = if v.narrow_window { 126.0 } else { 148.0 };
+    let card_width = if v.narrow_window { 118.0 } else { 148.0 };
     section(p, "settings-theme-preset", label).child(choices("theme-presets", label).children(
         ThemePreset::ALL.map(|preset| {
             let on = current == preset;
@@ -1567,13 +1572,8 @@ fn background_section<S: HasViewState>(p: &Palette, v: &PiluzViewState) -> El {
                             .color(p.text_muted),
                     )
                     .child(
-                        row()
-                            .key("background-strengths")
-                            .role("radiogroup")
-                            .label(strength_label)
-                            .flex_wrap()
-                            .gap(6.0)
-                            .children(BackgroundStrength::ALL.map(|strength| {
+                        inline_choices("background-strengths", strength_label).children(
+                            BackgroundStrength::ALL.map(|strength| {
                                 let on = cur_strength == strength;
                                 choice(
                                     p,
@@ -1584,7 +1584,8 @@ fn background_section<S: HasViewState>(p: &Palette, v: &PiluzViewState) -> El {
                                 .on_press(move |s: &mut S| {
                                     s.view_state_mut().choose_background_strength(strength);
                                 })
-                            })),
+                            }),
+                        ),
                     ),
             )
             .child(
@@ -1650,13 +1651,8 @@ fn font_size_section<S: HasViewState>(p: &Palette, v: &PiluzViewState) -> El {
                         .choose_font_size(current.saturating_add(FONT_SIZE_STEP));
                 }),
         );
-    let presets = row()
-        .key("font-size-presets")
-        .role("radiogroup")
-        .label(label)
-        .flex_wrap()
-        .gap(6.0)
-        .children(FONT_SIZE_PRESETS.map(|pct| {
+    let presets =
+        inline_choices("font-size-presets", label).children(FONT_SIZE_PRESETS.map(|pct| {
             let on = current == pct;
             let name = if pct == FONT_SIZE_DEFAULT {
                 t!(tr, "settings.font_size_default").to_owned()
@@ -1942,7 +1938,7 @@ fn section_tabs<S: HasViewState>(p: &Palette, v: &PiluzViewState) -> El {
         .focus_group()
 }
 
-const SECTION_TABS_WIDTH: f32 = 144.0;
+const SECTION_TABS_WIDTH: f32 = 156.0;
 
 /// The open dialog over the window, or nothing.
 pub(crate) fn settings_dialog<S: HasViewState>(

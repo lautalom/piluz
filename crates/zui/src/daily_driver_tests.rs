@@ -1727,6 +1727,51 @@ fn appearance_settings_use_width_cleanly_across_window_sizes() {
 }
 
 #[test]
+fn appearance_inline_choices_stay_within_narrow_zoomed_body_in_every_locale() {
+    for size in [(380.0, 508.0), TILED] {
+        let mut rt = sized(PiluzViewState::demo_appearance(), size);
+        for locale in translated_and_english_locales() {
+            let mut v = PiluzViewState::demo_appearance();
+            v.set_locale(locale);
+            v.shared.prefs.font_size_percent = Some(150);
+            v.shared.prefs.background = crate::BackgroundStyle::Mesh;
+            show(&mut rt, v);
+            let what = format!("{size:?} {locale} 150%");
+            let body = element(&rt, "settings-body").rect;
+            for key in [
+                "background-strength-subtle",
+                "background-strength-balanced",
+                "background-strength-vivid",
+                "font-size-85",
+                "font-size-100",
+                "font-size-115",
+                "font-size-130",
+            ] {
+                let r = element(&rt, key).rect;
+                assert!(
+                    r[0] >= body[0] - 0.5 && r[0] + r[2] <= body[0] + body[2] + 0.5,
+                    "{what}: {key} {r:?} overflows settings-body {body:?}"
+                );
+            }
+            assert_audit_clean(&rt, &what);
+        }
+    }
+}
+
+#[test]
+fn italian_about_tab_fits_on_one_line() {
+    let mut v = PiluzViewState::demo_settings();
+    v.set_locale("it");
+    let rt = sized(v, SHORT);
+    let name = element(&rt, "settings-tab-about/name").rect;
+    assert!(
+        name[3] <= 24.0,
+        "Italian About tab wrapped onto multiple lines: {name:?}"
+    );
+    assert_audit_clean(&rt, "it about tab");
+}
+
+#[test]
 fn the_channel_browser_fits_in_every_locale() {
     let mut app = demo_channels_app_state();
     if let Some(leads) = app.accounts[0].channels.get_mut(&LEADS) {

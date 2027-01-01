@@ -46,7 +46,7 @@ impl MediaSlot {
     pub const fn max_pt(self) -> [f32; 2] {
         match self {
             Self::Emoji => [20.0, 20.0],
-            Self::Avatar => [36.0, 36.0],
+            Self::Avatar => [72.0, 72.0],
             Self::LinkThumb => [64.0, 64.0],
             Self::InlineImage => [200.0, 150.0],
             Self::BlockImage => [480.0, 320.0],
