@@ -20,7 +20,7 @@ use crate::state::{
     SIDEBAR_TOPIC_CAP, SIDEBAR_TOPIC_PREVIEW, TopicRow, display_topic,
 };
 use crate::theme::{
-    BODY, Palette, SMALL, contrast_ratio, legible_channel_color, sidebar_section_style,
+    BODY, Palette, SECTION, SMALL, contrast_ratio, legible_channel_color, sidebar_section_style,
 };
 use crate::view::{
     empty_label, name_for, open_conversation, parse_hex_color, single_line_input, skeleton_rows,
