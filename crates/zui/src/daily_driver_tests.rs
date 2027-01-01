@@ -1109,6 +1109,51 @@ fn appearance_settings_switch_theme_and_background() {
 }
 
 #[test]
+fn display_math_uses_active_theme_colors() {
+    let mut v = PiluzViewState::demo_daily_driver();
+    v.shared.prefs.theme_mode = crate::ThemeMode::Light;
+    v.shared.prefs.theme_preset = crate::ThemePreset::Paper;
+    v.shared.prefs.background = crate::BackgroundStyle::None;
+    // Use invalid TeX so the display-math fence deterministically renders its styled source
+    // block regardless of whether the async math typesetter runs.
+    if let Some(last) = v.conversation.messages.last_mut() {
+        last.body = std::sync::Arc::new(zrender::RenderDoc {
+            blocks: vec![zrender::Block::MathDisplay {
+                tex: "\\not_a_real_macro{".to_owned(),
+            }],
+        });
+    }
+    let rt = sized(v, TILED);
+    let expected = crate::theme::palette(crate::ThemePreset::Paper, false);
+    let uses_theme_math_surface = rt.elements().into_iter().any(|e| {
+        !e.exiting
+            && e.path.contains("/tex/")
+            && e.fill == expected.code_bg
+            && e.border_color == Some(expected.hairline)
+    });
+    assert!(
+        uses_theme_math_surface,
+        "display math block should use the active theme's code_bg and hairline"
+    );
+}
+
+#[test]
+fn expressive_theme_appearance_dialog_fits_in_tiled_and_narrow_windows() {
+    for size in [TILED, SHORT] {
+        let mut v = PiluzViewState::demo_settings();
+        v.shared.prefs.theme_mode = crate::ThemeMode::Dark;
+        v.shared.prefs.theme_preset = crate::ThemePreset::Iris;
+        v.shared.prefs.background = crate::BackgroundStyle::Mesh;
+        v.shared.prefs.background_strength = crate::BackgroundStrength::Balanced;
+        let mut rt = sized(v, size);
+        click(&mut rt, "settings-tab-appearance");
+        assert!(has(&rt, "theme-prism-rim"));
+        assert!(has(&rt, "theme-preset-iris"));
+        assert!(has(&rt, "background-mesh"));
+    }
+}
+
+#[test]
 fn the_sidebar_of_settings_shows_one_section_at_a_time() {
     const GROUPS: [(&str, &[&str]); 6] = [
         (

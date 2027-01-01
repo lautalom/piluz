@@ -1341,11 +1341,11 @@ fn background_choice_thumb(
         },
         BackgroundStyle::Dots => {
             let tile = preview_pattern(style, preset, p);
-            base.pixels_tile(&tile, [10.0, 10.0])
+            base.pixels_tile(&tile, [20.0, 20.0])
         }
         BackgroundStyle::Grid => {
             let tile = preview_pattern(style, preset, p);
-            base.pixels_tile(&tile, [10.0, 10.0])
+            base.pixels_tile(&tile, [20.0, 20.0])
         }
         BackgroundStyle::Mesh => {
             let mesh = preview_pattern(style, preset, p);

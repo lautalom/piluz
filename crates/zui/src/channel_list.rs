@@ -380,7 +380,6 @@ fn topic_row<S: HasViewState>(p: &Palette, tr: Tr, id: ChannelId, i: usize, t: &
             .justify_between(),
         t.active,
     )
-    .hover(p.raised)
     .on_press(open_conversation::<S>(key))
     .child(
         text(name.to_owned())
@@ -681,7 +680,6 @@ fn channel_row<S: HasViewState>(
                     .center_y(),
                 active,
             )
-            .hover(p.raised)
             .hover_group()
             .child(toggle)
             .child(name)

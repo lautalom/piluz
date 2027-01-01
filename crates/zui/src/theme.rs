@@ -80,13 +80,16 @@ impl Palette {
         }
     }
 
-    /// Styles a sidebar navigation row's active or inactive background and optional accent edge.
+    /// Styles a sidebar navigation row's active or inactive fill, hover state, and optional accent
+    /// edge.
     pub(crate) fn apply_active_row(&self, el: El, active: bool) -> El {
-        let el = el.fill(if active {
-            self.active_row
-        } else {
-            self.row_sidebar
-        });
+        let el = el
+            .fill(if active {
+                self.active_row
+            } else {
+                self.row_sidebar
+            })
+            .hover(if active { self.active_row } else { self.raised });
         match (active, self.active_edge) {
             (true, Some(edge)) => el.border_sides([0.0, 0.0, 0.0, 3.0], edge),
             _ => el,
@@ -107,24 +110,41 @@ impl Palette {
         // Custom photos can contain pure white or pure black patches behind panes. Because GPU
         // alpha blending runs in linear space, dark panes need higher opacity over white than light
         // panes need over black to keep luminance low enough for WCAG AA (4.5:1).
-        let (sidebar_alpha, content_alpha, blur, boost) = match (style, strength, self.is_dark) {
-            (BackgroundStyle::Custom, BackgroundStrength::Subtle, true) => (0.97, 0.965, 8.0, 0.35),
-            (BackgroundStyle::Custom, BackgroundStrength::Balanced, true) => {
-                (0.955, 0.95, 6.0, 0.50)
-            }
-            (BackgroundStyle::Custom, BackgroundStrength::Vivid, true) => (0.90, 0.88, 4.0, 0.55),
-            (BackgroundStyle::Custom, BackgroundStrength::Subtle, false) => (0.93, 0.91, 8.0, 0.25),
-            (BackgroundStyle::Custom, BackgroundStrength::Balanced, false) => {
-                (0.88, 0.85, 6.0, 0.38)
-            }
-            (BackgroundStyle::Custom, BackgroundStrength::Vivid, false) => (0.80, 0.76, 4.0, 0.45),
-            (_, BackgroundStrength::Subtle, true) => (0.91, 0.88, 0.0, 0.14),
-            (_, BackgroundStrength::Balanced, true) => (0.84, 0.80, 0.0, 0.30),
-            (_, BackgroundStrength::Vivid, true) => (0.74, 0.68, 0.0, 0.42),
-            (_, BackgroundStrength::Subtle, false) => (0.86, 0.80, 0.0, 0.08),
-            (_, BackgroundStrength::Balanced, false) => (0.70, 0.62, 0.0, 0.18),
-            (_, BackgroundStrength::Vivid, false) => (0.56, 0.46, 0.0, 0.28),
-        };
+        let (sidebar_alpha, content_alpha, blur, boost) =
+            match (style, strength, self.is_dark, self.has_prism_rim) {
+                (BackgroundStyle::Custom, BackgroundStrength::Subtle, true, _) => {
+                    (0.97, 0.965, 8.0, 0.35)
+                }
+                (BackgroundStyle::Custom, BackgroundStrength::Balanced, true, _) => {
+                    (0.955, 0.95, 6.0, 0.50)
+                }
+                (BackgroundStyle::Custom, BackgroundStrength::Vivid, true, _) => {
+                    (0.90, 0.88, 4.0, 0.55)
+                }
+                (BackgroundStyle::Custom, BackgroundStrength::Subtle, false, _) => {
+                    (0.93, 0.91, 8.0, 0.25)
+                }
+                (BackgroundStyle::Custom, BackgroundStrength::Balanced, false, _) => {
+                    (0.88, 0.85, 6.0, 0.38)
+                }
+                (BackgroundStyle::Custom, BackgroundStrength::Vivid, false, _) => {
+                    (0.80, 0.76, 4.0, 0.45)
+                }
+                // Preserve Default's light procedural opacities, and add a light text boost in
+                // dark mode so sRGB-encoded Mesh pixels keep every status/link color >= 4.5:1.
+                (_, BackgroundStrength::Subtle, true, false) => (0.91, 0.88, 0.0, 0.14),
+                (_, BackgroundStrength::Balanced, true, false) => (0.86, 0.83, 0.0, 0.30),
+                (_, BackgroundStrength::Vivid, true, false) => (0.74, 0.68, 0.0, 0.38),
+                (_, BackgroundStrength::Subtle, false, false) => (0.90, 0.86, 0.0, 0.0),
+                (_, BackgroundStrength::Balanced, false, false) => (0.82, 0.76, 0.0, 0.0),
+                (_, BackgroundStrength::Vivid, false, false) => (0.72, 0.64, 0.0, 0.0),
+                (_, BackgroundStrength::Subtle, true, true) => (0.92, 0.89, 0.0, 0.22),
+                (_, BackgroundStrength::Balanced, true, true) => (0.87, 0.84, 0.0, 0.42),
+                (_, BackgroundStrength::Vivid, true, true) => (0.76, 0.70, 0.0, 0.48),
+                (_, BackgroundStrength::Subtle, false, true) => (0.88, 0.82, 0.0, 0.12),
+                (_, BackgroundStrength::Balanced, false, true) => (0.78, 0.70, 0.0, 0.26),
+                (_, BackgroundStrength::Vivid, false, true) => (0.62, 0.52, 0.0, 0.34),
+            };
         self.pane_sidebar = self.sidebar.alpha(sidebar_alpha);
         self.pane_content = self.content.alpha(content_alpha);
         self.row_sidebar = Color::TRANSPARENT;
@@ -305,7 +325,7 @@ fn default_light() -> Palette {
         badge_text: Color::srgb(0x414957),
         composer_border: Color::TRANSPARENT,
         has_prism_rim: false,
-        atmosphere: [0x4f75f0, 0xc7d6ff, 0x34b887].map(Color::srgb),
+        atmosphere: [0x2c56d6, 0xdde5ff, 0x16653e].map(Color::srgb),
     }
 }
 
@@ -447,7 +467,7 @@ fn grove_dark() -> Palette {
         online: Color::srgb(0x63ffa8),
         offline: Color::srgb(0x7eb09a),
         warning: Color::srgb(0xfcd05b),
-        danger: Color::srgb(0xff8590),
+        danger: Color::srgb(0xff949e),
         code_bg: Color::srgb(0x061711),
         mention_bg,
         mention_text,
@@ -554,7 +574,7 @@ fn ocean_dark() -> Palette {
         online: Color::srgb(0x52f2b5),
         offline: Color::srgb(0x7fa5cc),
         warning: Color::srgb(0xffcc66),
-        danger: Color::srgb(0xff8589),
+        danger: Color::srgb(0xff9699),
         code_bg: Color::srgb(0x051224),
         mention_bg,
         mention_text,
@@ -1116,6 +1136,10 @@ mod tests {
                             ("text", p.text),
                             ("text_muted", p.text_muted),
                             ("text_faint", p.text_faint),
+                            ("accent", p.accent),
+                            ("danger", p.danger),
+                            ("warning", p.warning),
+                            ("online", p.online),
                         ] {
                             let ratio = contrast(fg, effective);
                             if ratio < 4.5 {

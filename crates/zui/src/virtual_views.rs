@@ -46,7 +46,6 @@ fn view_row<S: HasViewState>(
             .justify_between(),
         active,
     )
-    .hover(p.raised)
     .on_press(move |s: &mut S| shortcuts::open_view(s.view_state_mut(), view.clone()))
     .child(
         text(label)

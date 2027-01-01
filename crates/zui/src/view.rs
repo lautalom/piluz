@@ -432,7 +432,6 @@ fn person_row<S: HasViewState>(p: &Palette, v: &PiluzViewState, person: &PersonR
             .center_y(),
         person.active,
     )
-    .hover(p.raised)
     .on_press(open_dm::<S>(person.dm_key.clone()))
     .children(presence.map(|status| presence_dot(p, status)))
     .child(person_name(p, &person.full_name, person.disambiguator.as_deref(), BODY).grow(1.0))

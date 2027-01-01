@@ -38,11 +38,16 @@ pub(crate) fn apply_window_background(
         },
         BackgroundStyle::Dots => {
             let tile = cached_pattern(style, preset, p);
-            el.pixels_tile(&tile, [32.0, 32.0])
+            let tile_pt = if preset == ThemePreset::Default {
+                24.0
+            } else {
+                32.0
+            };
+            el.pixels_tile(&tile, [tile_pt, tile_pt])
         }
         BackgroundStyle::Grid => {
             let tile = cached_pattern(style, preset, p);
-            el.pixels_tile(&tile, [36.0, 36.0])
+            el.pixels_tile(&tile, [32.0, 32.0])
         }
         BackgroundStyle::Mesh => {
             let mesh = cached_pattern(style, preset, p);
@@ -133,11 +138,21 @@ fn cached_pattern(style: BackgroundStyle, preset: ThemePreset, p: &Palette) -> P
         .clone()
 }
 
+/// Encodes a linear-space channel in `[0, 1]` to sRGB in `[0, 1]`.
+pub(crate) fn linear_to_srgb(v: f32) -> f32 {
+    let v = v.clamp(0.0, 1.0);
+    if v <= 0.003_130_8 {
+        v * 12.92
+    } else {
+        1.055 * v.powf(1.0 / 2.4) - 0.055
+    }
+}
+
 fn srgb_f32(c: Color) -> [f32; 3] {
     [
-        c.r.clamp(0.0, 1.0) * 255.0,
-        c.g.clamp(0.0, 1.0) * 255.0,
-        c.b.clamp(0.0, 1.0) * 255.0,
+        linear_to_srgb(c.r) * 255.0,
+        linear_to_srgb(c.g) * 255.0,
+        linear_to_srgb(c.b) * 255.0,
     ]
 }
 
@@ -162,17 +177,27 @@ fn blob(u: f32, v: f32, cx: f32, cy: f32, rx: f32, ry: f32) -> f32 {
 }
 
 fn generate_dots_rgba(preset: ThemePreset, p: &Palette) -> (u32, u32, Vec<u8>) {
-    const SIDE: u32 = 64;
-    let side_f = SIDE as f32;
+    let side: u32 = if preset == ThemePreset::Default {
+        48
+    } else {
+        64
+    };
+    let side_f = side as f32;
     let base = srgb_f32(p.window);
     let c0 = srgb_f32(p.atmosphere[0]);
     let c1 = srgb_f32(p.atmosphere[1]);
     let c2 = srgb_f32(p.atmosphere[2]);
-    let mix = if p.is_dark { 0.50_f32 } else { 0.42_f32 };
-    let mut rgba = vec![0u8; (SIDE * SIDE * 4) as usize];
+    let mix = if preset == ThemePreset::Default {
+        if p.is_dark { 0.42_f32 } else { 0.34_f32 }
+    } else if p.is_dark {
+        0.50_f32
+    } else {
+        0.42_f32
+    };
+    let mut rgba = vec![0u8; (side * side * 4) as usize];
 
-    for y in 0..SIDE {
-        for x in 0..SIDE {
+    for y in 0..side {
+        for x in 0..side {
             let fx = x as f32 + 0.5;
             let fy = y as f32 + 0.5;
             let dx = fx - side_f * 0.5;
@@ -182,41 +207,41 @@ fn generate_dots_rgba(preset: ThemePreset, p: &Palette) -> (u32, u32, Vec<u8>) {
             match preset {
                 ThemePreset::Default => {
                     let dist = dx.hypot(dy);
-                    let cov = (3.2 - dist).clamp(0.0, 1.0);
+                    let cov = (3.4 - dist).clamp(0.0, 1.0);
                     blend(&mut rgb, c0, cov * mix);
                 }
                 ThemePreset::Paper => {
                     // Risograph offset halftone: warm primary dot plus fine staggered ink grain.
                     let d1 = (fx - 20.0).hypot(fy - 20.0);
                     let d2 = (fx - 52.0).hypot(fy - 52.0);
-                    let cov1 = (3.8 - d1).clamp(0.0, 1.0);
-                    let cov2 = (2.3 - d2).clamp(0.0, 1.0);
+                    let cov1 = (4.2 - d1).clamp(0.0, 1.0);
+                    let cov2 = (2.6 - d2).clamp(0.0, 1.0);
                     blend(&mut rgb, c0, cov1 * mix);
                     blend(&mut rgb, c1, cov2 * mix * 0.85);
                 }
                 ThemePreset::Grove => {
-                    // Twin drifting botanical spores with a faint luminous halo.
-                    let d1 = (fx - 22.0).hypot(fy - 26.0);
-                    let d2 = (fx - 46.0).hypot(fy - 44.0);
-                    let halo = (-(d1 * d1) / 36.0).exp() * 0.22;
-                    let cov1 = (3.3 - d1).clamp(0.0, 1.0);
-                    let cov2 = (2.2 - d2).clamp(0.0, 1.0);
+                    // Twin drifting botanical spores with a luminous halo.
+                    let d1 = (fx - 18.0).hypot(fy - 26.0);
+                    let d2 = (fx - 46.0).hypot(fy - 40.0);
+                    let halo = (-(d1 * d1) / 48.0).exp() * 0.35;
+                    let cov1 = (3.6 - d1).clamp(0.0, 1.0);
+                    let cov2 = (2.6 - d2).clamp(0.0, 1.0);
                     blend(&mut rgb, c0, (halo + cov1) * mix);
                     blend(&mut rgb, c2, cov2 * mix * 0.9);
                 }
                 ThemePreset::Ocean => {
                     // Bioluminescent bubble ring with a tiny pelagic droplet.
                     let d1 = dx.hypot(dy);
-                    let ring = (1.6 - (d1 - 5.2).abs()).clamp(0.0, 1.0);
-                    let drop = (1.9 - (fx - 14.0).hypot(fy - 18.0)).clamp(0.0, 1.0);
+                    let ring = (1.8 - (d1 - 6.0).abs()).clamp(0.0, 1.0);
+                    let drop = (2.2 - (fx - 14.0).hypot(fy - 18.0)).clamp(0.0, 1.0);
                     blend(&mut rgb, c0, ring * mix);
                     blend(&mut rgb, c2, drop * mix * 0.85);
                 }
                 ThemePreset::Ember => {
                     // Rotated diamond ember spark with a glowing crimson aura.
                     let manhattan = dx.abs() + dy.abs();
-                    let diamond = (4.8 - manhattan).clamp(0.0, 1.0);
-                    let aura = (-(dx * dx + dy * dy) / 48.0).exp() * 0.28;
+                    let diamond = (5.4 - manhattan).clamp(0.0, 1.0);
+                    let aura = (-(dx * dx + dy * dy) / 56.0).exp() * 0.34;
                     blend(&mut rgb, c1, aura * mix);
                     blend(&mut rgb, c0, diamond * mix);
                 }
@@ -224,20 +249,20 @@ fn generate_dots_rgba(preset: ThemePreset, p: &Palette) -> (u32, u32, Vec<u8>) {
                     // Four-point astral starlight glint with a secondary cyan pinprick.
                     let ax = dx.abs();
                     let ay = dy.abs();
-                    let star = (1.6 - (ax * ay).sqrt()).clamp(0.0, 1.0)
-                        * (1.0 - (ax.max(ay) / 9.5).clamp(0.0, 1.0));
-                    let core = (2.2 - dx.hypot(dy)).clamp(0.0, 1.0);
-                    let twin = (1.8 - (fx - 14.0).hypot(fy - 50.0)).clamp(0.0, 1.0);
-                    blend(&mut rgb, c0, (star * 0.85 + core) * mix);
+                    let star = (1.8 - (ax * ay).sqrt()).clamp(0.0, 1.0)
+                        * (1.0 - (ax.max(ay) / 11.0).clamp(0.0, 1.0));
+                    let core = (2.5 - dx.hypot(dy)).clamp(0.0, 1.0);
+                    let twin = (2.0 - (fx - 14.0).hypot(fy - 50.0)).clamp(0.0, 1.0);
+                    blend(&mut rgb, c0, (star * 0.9 + core) * mix);
                     blend(&mut rgb, c1, core * mix * 0.45);
                     blend(&mut rgb, c2, twin * mix * 0.85);
                 }
             }
 
-            write_px(&mut rgba, ((y * SIDE + x) * 4) as usize, rgb);
+            write_px(&mut rgba, ((y * side + x) * 4) as usize, rgb);
         }
     }
-    (SIDE, SIDE, rgba)
+    (side, side, rgba)
 }
 
 fn generate_grid_rgba(preset: ThemePreset, p: &Palette) -> (u32, u32, Vec<u8>) {
@@ -247,7 +272,13 @@ fn generate_grid_rgba(preset: ThemePreset, p: &Palette) -> (u32, u32, Vec<u8>) {
     let c0 = srgb_f32(p.atmosphere[0]);
     let c1 = srgb_f32(p.atmosphere[1]);
     let c2 = srgb_f32(p.atmosphere[2]);
-    let mix = if p.is_dark { 0.34_f32 } else { 0.28_f32 };
+    let mix = if preset == ThemePreset::Default {
+        if p.is_dark { 0.28_f32 } else { 0.22_f32 }
+    } else if p.is_dark {
+        0.34_f32
+    } else {
+        0.28_f32
+    };
     let mut rgba = vec![0u8; (SIDE * SIDE * 4) as usize];
 
     for y in 0..SIDE {
@@ -258,8 +289,7 @@ fn generate_grid_rgba(preset: ThemePreset, p: &Palette) -> (u32, u32, Vec<u8>) {
 
             match preset {
                 ThemePreset::Default => {
-                    let on_line = x < 2 || y < 2;
-                    if on_line {
+                    if x < 2 || y < 2 {
                         blend(&mut rgb, c0, mix);
                     }
                 }
@@ -274,40 +304,49 @@ fn generate_grid_rgba(preset: ThemePreset, p: &Palette) -> (u32, u32, Vec<u8>) {
                     }
                 }
                 ThemePreset::Grove => {
-                    // Botanical diagonal lattice with luminous intersection buds.
-                    let d_plus = ((fx + fy).rem_euclid(side_f) - side_f * 0.5).abs();
-                    let d_minus = ((fx - fy).rem_euclid(side_f) - side_f * 0.5).abs();
-                    let trellis = (1.5 - d_plus.min(d_minus)).clamp(0.0, 1.0);
-                    let node = (3.0 - (fx - side_f * 0.5).hypot(fy - side_f * 0.5)).clamp(0.0, 1.0);
-                    blend(&mut rgb, c0, trellis * mix * 0.85);
-                    blend(&mut rgb, c2, node * mix * 1.1);
+                    // Botanical diagonal lattice whose lines intersect at (0, 0) and (32, 32),
+                    // accented with luminous buds at the center intersection.
+                    let sum_mod = (fx + fy).rem_euclid(side_f);
+                    let diff_mod = (fx - fy).rem_euclid(side_f);
+                    let d_plus = sum_mod.min(side_f - sum_mod);
+                    let d_minus = diff_mod.min(side_f - diff_mod);
+                    let trellis = (1.6 - d_plus.min(d_minus)).clamp(0.0, 1.0);
+                    let bud = (3.4 - (fx - side_f * 0.5).hypot(fy - side_f * 0.5)).clamp(0.0, 1.0);
+                    blend(&mut rgb, c0, trellis * mix * 0.88);
+                    blend(&mut rgb, c2, bud * mix * 1.15);
                 }
                 ThemePreset::Ocean => {
                     // Bathymetric sine-wave contour lines.
                     let u = fx / side_f;
-                    let wave1 = side_f * 0.25 + 6.0 * (u * TAU).sin();
-                    let wave2 = side_f * 0.75 + 6.0 * (u * TAU + 1.6).sin();
-                    let w1 = (1.6 - (fy - wave1).abs()).clamp(0.0, 1.0);
-                    let w2 = (1.5 - (fy - wave2).abs()).clamp(0.0, 1.0);
+                    let wave1 = side_f * 0.25 + 6.5 * (u * TAU).sin();
+                    let wave2 = side_f * 0.75 + 6.5 * (u * TAU + 1.6).sin();
+                    let w1 = (1.7 - (fy - wave1).abs()).clamp(0.0, 1.0);
+                    let w2 = (1.6 - (fy - wave2).abs()).clamp(0.0, 1.0);
                     blend(&mut rgb, c0, w1 * mix * 1.05);
-                    blend(&mut rgb, c2, w2 * mix * 0.75);
+                    blend(&mut rgb, c2, w2 * mix * 0.8);
                 }
                 ThemePreset::Ember => {
-                    // Angled volcanic chevron lattice with glowing ember vertices.
-                    let half = side_f * 0.5;
-                    let chev = ((fx - half).abs() + (fy - half).abs() - half).abs();
-                    let line = (1.6 - chev).clamp(0.0, 1.0);
-                    let vertex = (3.2 - (fx - half).hypot(fy - half)).clamp(0.0, 1.0);
-                    blend(&mut rgb, c1, line * mix * 0.95);
-                    blend(&mut rgb, c0, vertex * mix * 1.15);
+                    // Volcanic horizontal zigzag chevrons with glowing sparks at the peaks.
+                    let u = fx / side_f;
+                    let tri1 = 1.0 - (u * 2.0 - 1.0).abs();
+                    let tri2 = 1.0 - (((u + 0.5) % 1.0) * 2.0 - 1.0).abs();
+                    let y1 = 12.0 + tri1 * 12.0;
+                    let y2 = 44.0 + tri2 * 12.0;
+                    let chev1 = (1.7 - (fy - y1).abs()).clamp(0.0, 1.0);
+                    let chev2 = (1.6 - (fy - y2).abs()).clamp(0.0, 1.0);
+                    let peak1 = (3.2 - (fx - 32.0).hypot(fy - 24.0)).clamp(0.0, 1.0);
+                    let peak2 = (3.2 - fx.min(side_f - fx).hypot(fy - 56.0)).clamp(0.0, 1.0);
+                    blend(&mut rgb, c1, chev1.max(chev2) * mix * 0.98);
+                    blend(&mut rgb, c0, peak1.max(peak2) * mix * 1.2);
                 }
                 ThemePreset::Iris => {
-                    // Astral coordinate grid with duotone star-crosshairs at intersections.
-                    let on_grid = x < 1 || y < 1;
+                    // Astral coordinate grid intersecting at (32, 32) with a star-crosshair glint
+                    // right on the intersection.
                     let dx = (fx - side_f * 0.5).abs();
                     let dy = (fy - side_f * 0.5).abs();
-                    let cross = ((dx < 1.2 && dy < 7.0) || (dy < 1.2 && dx < 7.0)) as u8 as f32;
-                    let glint = (2.6 - dx.hypot(dy)).clamp(0.0, 1.0);
+                    let on_grid = dx < 0.8 || dy < 0.8;
+                    let cross = ((dx < 1.3 && dy < 8.0) || (dy < 1.3 && dx < 8.0)) as u8 as f32;
+                    let glint = (2.8 - dx.hypot(dy)).clamp(0.0, 1.0);
                     if on_grid {
                         blend(&mut rgb, c0, mix * 0.65);
                     }
@@ -329,7 +368,7 @@ fn generate_mesh_rgba(preset: ThemePreset, p: &Palette) -> (u32, u32, Vec<u8>) {
     let c0 = srgb_f32(p.atmosphere[0]);
     let c1 = srgb_f32(p.atmosphere[1]);
     let c2 = srgb_f32(p.atmosphere[2]);
-    let gain = if p.is_dark { 0.72_f32 } else { 0.80_f32 };
+    let gain = if p.is_dark { 0.66_f32 } else { 0.72_f32 };
     let mut rgba = vec![0u8; (W * H * 4) as usize];
 
     for y in 0..H {
@@ -340,9 +379,9 @@ fn generate_mesh_rgba(preset: ThemePreset, p: &Palette) -> (u32, u32, Vec<u8>) {
 
             match preset {
                 ThemePreset::Default => {
-                    // Calm architectural dual-glow.
-                    let g = if p.is_dark { 0.54_f32 } else { 0.36_f32 };
-                    blend(&mut rgb, c0, blob(u, v, 0.18, 0.22, 0.56, 0.56) * g);
+                    // Calm architectural dual-glow matching Default's original Mesh balance.
+                    let g = if p.is_dark { 0.55_f32 } else { 0.36_f32 };
+                    blend(&mut rgb, c0, blob(u, v, 0.18, 0.22, 0.55, 0.55) * g);
                     blend(&mut rgb, c1, blob(u, v, 0.82, 0.78, 0.62, 0.62) * g * 0.95);
                     blend(&mut rgb, c2, blob(u, v, 0.76, 0.18, 0.48, 0.48) * g * 0.55);
                 }
@@ -476,33 +515,64 @@ mod tests {
     }
 
     #[test]
-    fn procedural_patterns_differ_between_every_theme_preset() {
-        for dark in [true, false] {
-            for style in [
-                BackgroundStyle::Dots,
-                BackgroundStyle::Grid,
-                BackgroundStyle::Mesh,
-            ] {
-                let rendered: Vec<(ThemePreset, Vec<u8>)> = ThemePreset::ALL
-                    .into_iter()
-                    .map(|preset| {
-                        let p = palette(preset, dark);
-                        let (_, _, bytes) = match style {
-                            BackgroundStyle::Dots => generate_dots_rgba(preset, &p),
-                            BackgroundStyle::Grid => generate_grid_rgba(preset, &p),
-                            BackgroundStyle::Mesh => generate_mesh_rgba(preset, &p),
-                            BackgroundStyle::None | BackgroundStyle::Custom => (0, 0, Vec::new()),
-                        };
-                        (preset, bytes)
-                    })
-                    .collect();
-                for (i, (a, bytes_a)) in rendered.iter().enumerate() {
-                    for (b, bytes_b) in &rendered[i + 1..] {
-                        assert_ne!(
-                            bytes_a, bytes_b,
-                            "{style:?} (dark={dark}) identical for {a:?} and {b:?}"
-                        );
+    fn untouched_base_pixel_matches_window_srgb() {
+        let p = palette(ThemePreset::Paper, false);
+        let (w, _, rgba) = generate_grid_rgba(ThemePreset::Default, &p);
+        // Pixel (32, 32) is off the Default grid lines (x < 2 || y < 2) and must equal `p.window`.
+        let idx = ((32 * w + 32) * 4) as usize;
+        assert_eq!(
+            [rgba[idx], rgba[idx + 1], rgba[idx + 2]],
+            [0xd9, 0xc7, 0x96]
+        );
+    }
+
+    #[test]
+    fn procedural_patterns_have_distinct_geometry_per_preset() {
+        // Render every preset against the same fixed palette so color differences alone cannot
+        // mask shared geometry.
+        let fixed = palette(ThemePreset::Iris, true);
+        for style in [
+            BackgroundStyle::Dots,
+            BackgroundStyle::Grid,
+            BackgroundStyle::Mesh,
+        ] {
+            let rendered: Vec<_> = ThemePreset::ALL
+                .into_iter()
+                .map(|preset| {
+                    let (w, h, bytes) = match style {
+                        BackgroundStyle::Dots => generate_dots_rgba(preset, &fixed),
+                        BackgroundStyle::Grid => generate_grid_rgba(preset, &fixed),
+                        BackgroundStyle::Mesh => generate_mesh_rgba(preset, &fixed),
+                        BackgroundStyle::None | BackgroundStyle::Custom => (0, 0, Vec::new()),
+                    };
+                    (preset, w, h, bytes)
+                })
+                .collect();
+            for (i, (a, wa, ha, bytes_a)) in rendered.iter().enumerate() {
+                for (b, wb, hb, bytes_b) in &rendered[i + 1..] {
+                    if (wa, ha) != (wb, hb) {
+                        continue;
                     }
+                    let total = (*wa as usize) * (*ha as usize);
+                    let differing = bytes_a
+                        .as_chunks::<4>()
+                        .0
+                        .iter()
+                        .zip(bytes_b.as_chunks::<4>().0.iter())
+                        .filter(|(pa, pb)| {
+                            pa[0]
+                                .abs_diff(pb[0])
+                                .max(pa[1].abs_diff(pb[1]))
+                                .max(pa[2].abs_diff(pb[2]))
+                                >= 8
+                        })
+                        .count();
+                    let ratio = differing as f32 / total as f32;
+                    assert!(
+                        ratio >= 0.015,
+                        "{style:?} geometry too similar between {a:?} and {b:?}: {differing}/{total} ({:.2}%)",
+                        ratio * 100.0
+                    );
                 }
             }
         }

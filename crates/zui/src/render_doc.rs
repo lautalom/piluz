@@ -680,7 +680,15 @@ impl<'a> DocCx<'a> {
                 image_url,
             } => self.link_embed::<S>(href, title, description, image_url.as_deref()),
             Block::MathDisplay { tex } => {
-                let style = rune_kit::MarkdownStyle::neutral(p.is_dark)
+                static DARK_MATH_STYLE: OnceLock<rune_kit::MarkdownStyle> = OnceLock::new();
+                static LIGHT_MATH_STYLE: OnceLock<rune_kit::MarkdownStyle> = OnceLock::new();
+                let base = if p.is_dark {
+                    DARK_MATH_STYLE.get_or_init(|| rune_kit::MarkdownStyle::neutral(true))
+                } else {
+                    LIGHT_MATH_STYLE.get_or_init(|| rune_kit::MarkdownStyle::neutral(false))
+                };
+                let style = base
+                    .clone()
                     .text(p.text)
                     .muted(p.text_muted)
                     .code_block(p.code_bg, p.hairline)
