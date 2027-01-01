@@ -384,7 +384,7 @@ pub struct UserPreferences {
     /// Optional local marker shape per Channel, with the keys of [`Self::channel_emojis`]. A
     /// Channel has a shape or an emoji, not both.
     pub channel_markers: BTreeMap<String, ChannelMarker>,
-    /// Optional local preset character avatar per Account, keyed by `AccountId`.
+    /// Optional local preset character avatar per Account, keyed by the `AccountId` string.
     pub default_avatars: BTreeMap<String, PresetAvatar>,
     /// Whether the view of a Channel lists each Topic on one line, without its first message.
     pub compact_topics: bool,

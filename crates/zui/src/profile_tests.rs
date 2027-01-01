@@ -449,11 +449,17 @@ fn preset_avatar_renders_without_custom_photo_and_uploaded_photo_wins() {
     assert!(has(&rt, "settings-picture/profile/avatar/preset/character"));
     assert!(!has(&rt, "settings-picture/profile/avatar/face/initials"));
 
-    // Once the user has an uploaded custom picture with decoded pixels, the uploaded photo wins
-    // and Settings notes that the uploaded picture is shown instead.
+    // When an uploaded custom picture exists on the server, before its pixels are decoded the
+    // preset is still what renders, so the "uploaded picture is shown" note stays hidden.
     set_picture(&mut app.accounts[0], Some(PICTURE));
+    rt.update(|s, _| s.sync_from_app_state(&app));
+    settle(&mut rt);
+    assert!(has(&rt, "settings-picture/profile/avatar/preset/character"));
+    assert!(!has(&rt, "settings-avatar/uploaded-note"));
+
+    // Once the uploaded custom picture pixels are decoded, the uploaded photo wins and Settings
+    // notes that the uploaded picture is shown instead.
     rt.update(|s, _| {
-        s.sync_from_app_state(&app);
         s.insert_media(url.clone(), Pixels::new(), 16);
     });
     settle(&mut rt);
@@ -467,10 +473,25 @@ fn preset_avatar_renders_without_custom_photo_and_uploaded_photo_wins() {
     settle(&mut rt);
     assert!(has(&rt, "settings-picture/profile/avatar/preset/character"));
 
-    // Resetting to initials clears the preset and falls back to initials.
-    click(&mut rt, "settings-avatar-reset");
+    // Pressing Enter on "Reset to initials" clears the preset and moves keyboard focus to the
+    // Initials tile rather than dropping focus to the dialog.
+    rt.update(|_, tx| tx.focus_when_shown("settings-avatar-reset", true));
+    settle(&mut rt);
+    press(&mut rt, Key::Enter);
+    settle(&mut rt);
     assert_eq!(rt.state.shared.prefs.default_avatar(&account), None);
     assert!(has(&rt, "settings-picture/profile/avatar/face/initials"));
+    let focused = rt
+        .elements()
+        .into_iter()
+        .find(|e| e.focused && !e.exiting)
+        .map(|e| e.path);
+    assert!(
+        focused
+            .as_deref()
+            .is_some_and(|p| p.ends_with("/settings-avatar-char-initials")),
+        "expected focus on initials tile, got {focused:?}"
+    );
 }
 
 #[test]

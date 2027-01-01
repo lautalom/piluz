@@ -8,7 +8,7 @@ Changes to Piluz are listed here. The format follows [Keep a Changelog](https://
 
 - Three more Channel indicator styles in Settings → Appearance: text only, a color square, and a tinted card. A card has the Channel's color behind its header and a softer tint behind its Topics, and its text keeps WCAG 2.2 AA contrast in every theme and over `Subtle` and `Balanced` window backgrounds.
 - A marker for each Channel in "Customize channel": dot, square, diamond, hash, or none, in place of what the indicator style draws. A Channel has a marker shape or an emoji. Shapes are saved per Account and Channel in `settings.json` as `channel_markers`.
-- Profile picture preview in the sidebar footer user card (34 pt avatar with corner presence badge) and the OwnStatus dialog header (52 pt avatar preview with display name, availability, and an expandable inline avatar customizer).
+- Profile picture preview in the sidebar footer user card (34 pt avatar with corner presence badge) and the OwnStatus dialog header (48 pt avatar preview with display name, availability, and an expandable inline avatar customizer).
 - Ten built-in multi-color SVG character avatars (Robot, Cat, Owl, Fox, Ghost, Astronaut, Penguin, Bear, Octopus, and Sprout) with eight curated WCAG-safe background colors and Circle or Rounded square frames, customizable per Account from both Settings → Account and the OwnStatus dialog (saved locally in `settings.json` as `default_avatars`, working offline and when server avatar changes are disabled).
 
 ### Changed

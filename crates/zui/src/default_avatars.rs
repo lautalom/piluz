@@ -1,11 +1,11 @@
-//! Built-in selectable character avatars ("muñequitos") and shared user avatar rendering.
+//! Built-in selectable character avatars and shared user avatar rendering.
 //!
 //! Each character is a multi-color SVG [`rune::Icon`] rendered over a curated high-contrast
 //! background color in either a circle or rounded-square frame. Users without an uploaded
 //! Zulip profile picture can customize these locally per Account, even offline or when the
 //! Organization disables server avatar changes.
 
-use rune::{Color, El, Icon, Pixels, SurfaceFit, TextStyle, col, el, icon, row, text};
+use rune::{Color, El, Icon, Pixels, SurfaceFit, TextStyle, Tx, col, el, icon, row, text};
 use zmodel::{AvatarCharacter, AvatarColor, AvatarShape, PresenceStatus, PresetAvatar};
 
 use crate::composer::small_button;
@@ -68,8 +68,8 @@ static OWL: Icon = Icon {
     name: "piluz-avatar-owl",
     view: 48.0,
     body: concat!(
-        r##"<path fill="#D97706" d="M11 16L9 7l9 6zM37 16l2-9-9 6z"/>"##,
-        r##"<ellipse cx="24" cy="26.5" rx="15" ry="15.5" fill="#B45309"/>"##,
+        r##"<path fill="#D97706" stroke="#FEF3C7" stroke-width="1.4" stroke-linejoin="round" d="M11 16L9 7l9 6zM37 16l2-9-9 6z"/>"##,
+        r##"<ellipse cx="24" cy="26.5" rx="15" ry="15.5" fill="#C26D1F" stroke="#FEF3C7" stroke-width="1.6"/>"##,
         r##"<ellipse cx="24" cy="33" rx="10" ry="8" fill="#FEF3C7"/>"##,
         r##"<circle cx="18" cy="22" r="6.5" fill="#FFFBEB"/>"##,
         r##"<circle cx="30" cy="22" r="6.5" fill="#FFFBEB"/>"##,
@@ -135,7 +135,7 @@ static PENGUIN: Icon = Icon {
     name: "piluz-avatar-penguin",
     view: 48.0,
     body: concat!(
-        r##"<ellipse cx="24" cy="26" rx="15" ry="16" fill="#1E293B"/>"##,
+        r##"<ellipse cx="24" cy="26" rx="15" ry="16" fill="#1E293B" stroke="#E2E8F0" stroke-width="1.8"/>"##,
         r##"<path fill="#F8FAFC" d="M24 20c-2-3.5-8.5-3-9.5 3.5-1 6.5 3.2 14.5 9.5 14.5s10.5-8 9.5-14.5C32.5 17 26 16.5 24 20z"/>"##,
         r##"<circle cx="18.2" cy="23" r="2.4" fill="#0F172A"/>"##,
         r##"<circle cx="29.8" cy="23" r="2.4" fill="#0F172A"/>"##,
@@ -570,17 +570,25 @@ pub(crate) fn preset_avatar_picker<S: HasViewState>(
                     )
                     .child(choices("shapes", t!(tr, "avatar.shape")).children(shapes)),
             )
-            .child(row().key("reset-row").w_full().flex_wrap().child(
+            .child(row().key("reset-row").w_full().flex_wrap().child({
+                let initials_tile = format!("{key_prefix}-char-initials");
                 small_button(p, reset_key, reset_label, reset_label, false).on_press(
-                    move |s: &mut S| {
+                    move |s: &mut S, tx: &mut Tx| {
                         s.view_state_mut()
                             .choose_default_avatar(reset_account.clone(), None);
+                        tx.focus_when_shown(initials_tile.clone(), tx.focus_visible());
                     },
-                ),
-            ))
+                )
+            }))
     });
 
-    let uploaded_note = profile.has_custom_picture.then(|| {
+    let showing_uploaded_photo = profile.has_custom_picture
+        && profile
+            .avatar_url
+            .as_ref()
+            .and_then(|url| v.media.pixels(url))
+            .is_some();
+    let uploaded_note = showing_uploaded_photo.then(|| {
         text(t!(tr, "avatar.uploaded_photo_active"))
             .key("uploaded-note")
             .role("status")
@@ -679,13 +687,15 @@ mod tests {
         }
     }
 
+    /// Verifies that the white check mark drawn inside the selected color swatch meets WCAG AA
+    /// (>= 4.5:1) contrast on every curated avatar background color.
     #[test]
-    fn every_curated_avatar_color_meets_wcag_aa_with_white() {
+    fn every_curated_avatar_color_meets_wcag_aa_for_white_swatch_check() {
         for color in AvatarColor::ALL {
             let ratio = contrast_ratio(avatar_white(), avatar_color_rgb(color));
             assert!(
                 ratio >= 4.5,
-                "{color:?} contrast ratio with white is {ratio:.2} (< 4.5)"
+                "{color:?} contrast ratio with white check mark is {ratio:.2} (< 4.5)"
             );
         }
     }

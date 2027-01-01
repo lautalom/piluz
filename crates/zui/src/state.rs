@@ -66,9 +66,8 @@ pub use zmodel::{
     AvatarCharacter, AvatarColor, AvatarShape, BackgroundError, BackgroundStrength,
     BackgroundStyle, ChannelIndicatorStyle, ChannelMarker, FONT_SIZE_DEFAULT, FONT_SIZE_MAX,
     FONT_SIZE_MIN, FONT_SIZE_STEP, PresetAvatar, SIDEBAR_SECTION_FONT_SIZE_DEFAULT,
-    SIDEBAR_SECTION_FONT_SIZE_MAX,
-    SIDEBAR_SECTION_FONT_SIZE_MIN, SIDEBAR_SECTION_FONT_SIZE_STEP, ThemeMode, ThemePreset,
-    UpdateFrequency, UpdateMode, UserPreferences,
+    SIDEBAR_SECTION_FONT_SIZE_MAX, SIDEBAR_SECTION_FONT_SIZE_MIN, SIDEBAR_SECTION_FONT_SIZE_STEP,
+    ThemeMode, ThemePreset, UpdateFrequency, UpdateMode, UserPreferences,
 };
 
 /// How many Direct Message rows of the Inbox load an avatar, from the top of the list. The rest
@@ -3016,7 +3015,8 @@ impl PiluzViewState {
     /// order: block images, link preview thumbnails, custom emoji, inline images, and custom
     /// emoji reactions. While the emoji picker is open, the custom emoji it lists follow. The
     /// spinner Zulip sends until a thumbnail is ready is left out. The avatars that the Inbox's list
-    /// and Settings draw come first.
+    /// and the user's own profile surfaces (sidebar footer, OwnStatus dialog, and Settings) draw
+    /// come first.
     ///
     /// Images dropped for [`MEDIA_BYTE_CAP`] are left out until their message is on screen or
     /// the picker lists them, or `app` would decode them again on every event. Even then, one
@@ -3046,8 +3046,8 @@ impl PiluzViewState {
     }
 
     /// The images drawn beside the messages: those in the open emoji picker, the avatars of the
-    /// Inbox's list, and the user's own in Settings. They are small, and no message on screen should
-    /// push them out.
+    /// Inbox's list, and the signed-in user's own avatar when not replaced by a local preset. They
+    /// are small, and no message on screen should push them out.
     fn media_outside_messages(&self) -> BTreeSet<String> {
         let mut urls: BTreeSet<String> = self.picker_media_urls().into_iter().collect();
         urls.extend(self.shown_avatar_urls());

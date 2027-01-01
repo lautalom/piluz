@@ -464,7 +464,7 @@ fn own_status_header_preview_and_inline_avatar_picker_work() {
     click(&mut rt, TRIGGER);
     assert!(has(&rt, PANEL));
 
-    // Dialog header shows enlarged preview avatar (52x52) with presence overlay and customize button.
+    // Dialog header shows enlarged preview avatar (48x48) with presence overlay and customize button.
     let header_avatar = element(&rt, "/own-status-profile/summary/avatar").rect;
     assert!(
         (header_avatar[2] - OWN_STATUS_HEADER_AVATAR).abs() < 0.5

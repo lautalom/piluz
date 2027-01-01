@@ -136,9 +136,35 @@ pub fn custom_realm_icon(url: Option<&str>, source: Option<&str>) -> Option<Stri
     uploaded.then(|| url.to_owned())
 }
 
-/// The current user's avatar URL if they uploaded that picture, from what the server sent. A
-/// Gravatar image, which the server generates while there is no upload, counts as none.
-pub(crate) fn custom_avatar(url: Option<String>) -> Option<String> {
+/// Whether `url` is a server-generated avatar URL (Gravatar or `/static/` default image).
+fn is_generated_avatar_url(url: &str) -> bool {
+    let trimmed = url.trim();
+    if zapi::is_gravatar_url(trimmed) || trimmed.starts_with("/static/") {
+        return true;
+    }
+    if let Some((_, rest)) = trimmed.split_once("://")
+        && let Some(slash) = rest.find('/')
+    {
+        return rest[slash..].starts_with("/static/");
+    }
+    false
+}
+
+/// Whether the current user's avatar (`url`, `source`) is an uploaded picture rather than a
+/// server-generated one (Gravatar `"G"`, Jdenticon `"J"`, or `/static/` default).
+pub(crate) fn is_custom_avatar(url: Option<&str>, source: Option<&str>) -> bool {
+    let Some(url) = url.map(str::trim).filter(|url| !url.is_empty()) else {
+        return false;
+    };
+    match source.map(str::trim).filter(|source| !source.is_empty()) {
+        Some(source) => source == "U",
+        None => !is_generated_avatar_url(url),
+    }
+}
+
+/// Drops blank or Gravatar URLs for the current user while keeping uploaded and non-Gravatar
+/// server URLs (such as Jdenticon or `/static/` defaults) so they can draw when no preset is set.
+fn retained_own_avatar_url(url: Option<String>) -> Option<String> {
     url.filter(|url| !url.trim().is_empty() && !zapi::is_gravatar_url(url))
 }
 
@@ -1333,6 +1359,9 @@ pub struct AccountState {
     /// Only administrators may change profile pictures: `realm_avatar_changes_disabled`, false
     /// until the server says otherwise.
     pub avatar_changes_disabled: bool,
+    /// The current user's `avatar_source` from `/register` or `realm_user` events (`"U"` for an
+    /// uploaded picture, `"G"` for Gravatar, `"J"` for Jdenticon).
+    pub own_avatar_source: Option<String>,
     pub avatar_update_state: AvatarUpdateState,
     /// The last write that failed outside the composer and the edit box, shown until dismissed.
     pub write_error: Option<WriteError>,
@@ -1454,6 +1483,7 @@ impl fmt::Debug for AccountState {
             upload_state,
             upload_target_moved => "upload_target_moved": upload_target_moved.is_some(),
             avatar_changes_disabled,
+            own_avatar_source,
             avatar_update_state,
             write_error,
             message_delete_limit_secs,
@@ -1542,6 +1572,7 @@ impl AccountState {
             upload_state: UploadState::Idle,
             upload_target_moved: None,
             avatar_changes_disabled: false,
+            own_avatar_source: None,
             avatar_update_state: AvatarUpdateState::Idle,
             write_error: None,
             message_delete_limit_secs: None,
@@ -1807,15 +1838,17 @@ impl AccountState {
     pub fn has_custom_avatar(&self) -> bool {
         self.user_id
             .and_then(|id| self.users.get(&id))
-            .is_some_and(|me| custom_avatar(me.avatar_url.clone()).is_some())
+            .is_some_and(|me| {
+                is_custom_avatar(me.avatar_url.as_deref(), self.own_avatar_source.as_deref())
+            })
     }
 
     /// Sets a user's avatar to `url` as the server sent it. For the current user a Gravatar image
-    /// counts as none, so an answer, an event, and the next `/register`, which leaves Gravatar URLs
-    /// out, all end in the same state.
+    /// counts as none, while non-Gravatar generated URLs (Jdenticon, `/static/`) stay available
+    /// when no local preset is selected.
     pub(crate) fn set_avatar(&mut self, user_id: UserId, url: Option<String>) {
         let url = if self.user_id == Some(user_id) {
-            custom_avatar(url)
+            retained_own_avatar_url(url)
         } else {
             url
         };
@@ -1888,6 +1921,7 @@ impl AccountState {
         }
         self.presence_disabled = reg.realm_presence_disabled.unwrap_or(false);
         self.avatar_changes_disabled = reg.realm_avatar_changes_disabled.unwrap_or(false);
+        self.own_avatar_source = reg.avatar_source.clone();
         self.server_set_presence_enabled(
             reg.user_settings
                 .as_ref()

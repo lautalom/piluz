@@ -283,6 +283,7 @@ impl AccountRequest {
                 result: Err(error),
             },
             Self::ResetAvatar => AccountResponse::AvatarUpdated {
+                uploaded: false,
                 result: Err(AvatarError::Request(error)),
             },
             Self::SetPresenceEnabled { enabled } => AccountResponse::PresenceEnabledUpdated {
@@ -385,6 +386,7 @@ impl AccountRequest {
         match self {
             Self::ResetAvatar => {
                 return Some(AccountResponse::AvatarUpdated {
+                    uploaded: false,
                     result: Err(AvatarError::Offline),
                 });
             }
@@ -713,6 +715,7 @@ pub enum AccountResponse {
         result: Result<(), String>,
     },
     AvatarUpdated {
+        uploaded: bool,
         result: Result<Option<String>, AvatarError>,
     },
     /// The answer to [`AccountRequest::SetPresenceEnabled`], with the value it asked for.
@@ -909,8 +912,9 @@ impl fmt::Debug for AccountResponse {
                 .field("message_id", message_id)
                 .field("result", result)
                 .finish(),
-            Self::AvatarUpdated { result } => f
+            Self::AvatarUpdated { uploaded, result } => f
                 .debug_struct("AvatarUpdated")
+                .field("uploaded", uploaded)
                 .field("has_avatar", &result.as_ref().map(Option::is_some))
                 .finish(),
             Self::PresenceEnabledUpdated { enabled, result } => f
@@ -1110,6 +1114,7 @@ mod tests {
         assert_eq!(
             AccountRequest::ResetAvatar.into_offline_failure("fetch", "write"),
             Some(AccountResponse::AvatarUpdated {
+                uploaded: false,
                 result: Err(AvatarError::Offline),
             })
         );
@@ -1148,6 +1153,7 @@ mod tests {
             result: Ok("super-secret-markdown".to_owned()),
         };
         let avatar = AccountResponse::AvatarUpdated {
+            uploaded: true,
             result: Ok(Some("https://chat.zune.test/secret-avatar.png".to_owned())),
         };
         let out = format!("{req:?} {resp:?} {avatar:?}");

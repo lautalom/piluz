@@ -883,6 +883,7 @@ fn failure(command: &SyncCommand, error: &str) -> Option<SyncSignal> {
         }),
         SyncCommand::UploadAvatar { .. } => {
             Some(SyncSignal::Response(AccountResponse::AvatarUpdated {
+                uploaded: true,
                 result: Err(AvatarError::Request(error.to_owned())),
             }))
         }
@@ -1208,7 +1209,10 @@ async fn run_write(
                 .await
                 .map(|resp| resp.avatar_url)
                 .map_err(|err| AvatarError::Request(write_err(err)));
-            SyncSignal::Response(AccountResponse::AvatarUpdated { result })
+            SyncSignal::Response(AccountResponse::AvatarUpdated {
+                uploaded: true,
+                result,
+            })
         }
         SyncCommand::Request(req) => match req {
             AccountRequest::SendMessage { request } => {
@@ -1303,7 +1307,10 @@ async fn run_write(
                     .await
                     .map(|resp| resp.avatar_url)
                     .map_err(|err| AvatarError::Request(write_err(err)));
-                SyncSignal::Response(AccountResponse::AvatarUpdated { result })
+                SyncSignal::Response(AccountResponse::AvatarUpdated {
+                    uploaded: false,
+                    result,
+                })
             }
             AccountRequest::SetPresenceEnabled { enabled } => {
                 let result = client
