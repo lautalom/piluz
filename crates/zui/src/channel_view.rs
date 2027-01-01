@@ -10,11 +10,12 @@ use zmodel::{
 
 use crate::dm_inbox::format_compact_time;
 use crate::i18n::t;
+use crate::pane_resize::compact_topic_divider;
 use crate::shortcuts;
 use crate::state::{
     ChannelTopicRow, HasViewState, MESSAGE_LIST, PiluzViewState, RowStart, display_topic,
 };
-use crate::theme::{BODY, BODY_STRONG, HEADING, Palette, SMALL};
+use crate::theme::{BODY, BODY_STRONG, COMPACT_ROW_GAP, COMPACT_ROW_PAD, HEADING, Palette, SMALL};
 use crate::view::{current_unix_secs, go_to_conversation, message_row, unread_badge, with_unread};
 use crate::virtual_views::pane_message;
 
@@ -29,9 +30,6 @@ const MAX_START_HEIGHT: f32 = 240.0;
 
 /// Where the cut fades out. Shorter messages have this much room under them, so they do not fade.
 const CUT_FADE: f32 = 16.0;
-
-/// The width of the names in the compact list, so that the previews line up.
-const COMPACT_NAME_WIDTH: f32 = 220.0;
 
 /// How many Topics past the ones on screen have their first message fetched.
 const LOOKAHEAD: usize = 3;
@@ -196,6 +194,7 @@ fn compact_topic_row<S: HasViewState>(
     id: ChannelId,
     i: usize,
     now_secs: i64,
+    name_width: f32,
 ) -> El {
     let Some(t) = v.conversation.topics.get(i) else {
         return col().h(0.0);
@@ -228,8 +227,8 @@ fn compact_topic_row<S: HasViewState>(
         .checked(selected)
         .w_full()
         .h(COMPACT_TOPIC)
-        .px(20.0)
-        .gap(12.0)
+        .px(COMPACT_ROW_PAD)
+        .gap(COMPACT_ROW_GAP)
         .center_y()
         .border_sides([0.0, 0.0, 1.0, 0.0], p.hairline)
         .fill(if selected { p.raised } else { p.row_content })
@@ -244,7 +243,7 @@ fn compact_topic_row<S: HasViewState>(
                 .font(if t.unread > 0 { BODY_STRONG } else { BODY })
                 .color(if t.muted { p.text_faint } else { p.text })
                 .dir(Direction::Auto)
-                .w(COMPACT_NAME_WIDTH)
+                .w(name_width)
                 .shrink()
                 .min_w(0.0)
                 .truncate()
@@ -309,6 +308,7 @@ pub(crate) fn channel_view<S: HasViewState>(
     p: &Palette,
     v: &PiluzViewState,
     id: ChannelId,
+    main_width: f32,
     now: LocalTime,
     touch: bool,
 ) -> El {
@@ -345,9 +345,16 @@ pub(crate) fn channel_view<S: HasViewState>(
     }
     let palette = *p;
     let one_line = v.shared.prefs.compact_topics;
+    let name_width = v.compact_topic_name_width_in(main_width);
     // Rows are drawn again in the other form. The list keeps its key, and so its place.
-    let version =
-        v.messages_version ^ v.theme_version(palette.is_dark) ^ (u64::from(one_line) << 63);
+    let version = v.messages_version
+        ^ v.theme_version(palette.is_dark)
+        ^ (u64::from(one_line) << 63)
+        ^ if one_line {
+            u64::from(name_width.round() as u16) << 32
+        } else {
+            0
+        };
     let now_secs = v.timestamp_now_secs.unwrap_or_else(current_unix_secs);
     let list = col()
         .key(MESSAGE_LIST)
@@ -374,7 +381,14 @@ pub(crate) fn channel_view<S: HasViewState>(
                     topic_list_key::<S>,
                     move |s: &S, i| {
                         if one_line {
-                            compact_topic_row::<S>(s.view_state(), palette, id, i, now_secs)
+                            compact_topic_row::<S>(
+                                s.view_state(),
+                                palette,
+                                id,
+                                i,
+                                now_secs,
+                                name_width,
+                            )
                         } else {
                             topic_row::<S>(s.view_state(), palette, id, i, now, touch)
                         }
@@ -383,6 +397,16 @@ pub(crate) fn channel_view<S: HasViewState>(
                 .virtual_rows_version(version)
                 .on_visible_rows_detail::<S>(note_visible_topics::<S>),
         );
+    let divider = one_line
+        .then(|| {
+            compact_topic_divider::<S>(
+                p,
+                v,
+                main_width,
+                v.conversation.topics.len() as f32 * COMPACT_TOPIC,
+            )
+        })
+        .flatten();
     // Each view has its own scroll offset, as in the message list.
     col()
         .key(format!("list-{}", v.list_epoch))
@@ -390,6 +414,7 @@ pub(crate) fn channel_view<S: HasViewState>(
         .min_h(0.0)
         .w_full()
         .child(list)
+        .children(divider)
 }
 
 /// Goes back from a Topic to its Channel `id`. As in [`topic_header`], the button goes away.

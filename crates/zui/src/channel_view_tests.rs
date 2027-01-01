@@ -1,7 +1,7 @@
 //! The view of a Channel: how it is opened from the sidebar and from a Topic, what it lists, and
 //! what can be done from it.
 
-use rune::{Key, Runtime};
+use rune::{Cursor, Key, Runtime};
 use zmodel::{
     ActiveView, AppState, ChannelId, ConnectionState, ConversationKey, UiAction, VisibilityPolicy,
 };
@@ -13,11 +13,11 @@ use crate::daily_driver_tests::{
 use crate::i18n::translated_and_english_locales;
 use crate::intent::test_support::drain_ui_actions;
 use crate::layout_tests::{
-    NARROW, SHORT, TILED, assert_audit_clean, element, press, settle, show, sized, type_text,
-    within,
+    NARROW, SHORT, TILED, assert_audit_clean, element, press, resize, settle, show, sized,
+    type_text, within,
 };
 use crate::state::MESSAGE_LIST;
-use crate::theme::dark;
+use crate::theme::{COMPACT_TOPIC_NAME_DEFAULT, COMPACT_TOPIC_NAME_MIN_WIDTH, dark};
 use crate::{
     ComposerMode, EmojiPickerTarget, PiluzViewState, demo_channel_view_app_state,
     demo_channels_app_state,
@@ -532,4 +532,140 @@ fn the_compact_list_drops_what_was_about_a_message_it_no_longer_draws() {
         v.apply_preferences(&prefs, &[]);
     });
     assert!(rt.state.confirm_delete.is_none());
+}
+
+#[test]
+fn the_compact_list_resizes_topic_name_and_body_columns() {
+    let mut app = demo_channel_view_app_state();
+    open(&mut app, ActiveView::Channel(GENERAL));
+    let mut rt = sized(view_of(&app), TALL);
+    assert!(rt.find("compact-topic-divider").is_none(), "classic view");
+
+    click(&mut rt, "compact-topics");
+    let handle_key = "compact-topic-divider/resize-handle";
+    assert!(has(&rt, "compact-topic-divider"));
+    assert!(has(&rt, handle_key));
+    assert_audit_clean(&rt, "compact divider");
+
+    let row_name = "topic-metrics dashboard/name";
+    let row_preview = "topic-metrics dashboard/preview";
+    let initial_name_w = element(&rt, row_name).rect[2];
+    let initial_preview_w = element(&rt, row_preview).rect[2];
+    assert_eq!(initial_name_w, COMPACT_TOPIC_NAME_DEFAULT);
+
+    // Height stops at the last compact row when fewer rows than the viewport exist.
+    let divider_rect = element(&rt, "compact-topic-divider").rect;
+    let topic_count = rt.state.conversation.topics.len() as f32;
+    assert_eq!(divider_rect[3], topic_count * 36.0);
+    let name_rect = element(&rt, row_name).rect;
+    assert_eq!(divider_rect[0], name_rect[0] + name_rect[2] + 6.0);
+
+    // Dragging previews only the guide line; releasing updates columns and emits the setting.
+    rt.state.drain_intents();
+    let [hx, hy, hw, hh] = element(&rt, handle_key).rect;
+    let (cx, cy) = (hx + hw / 2.0, hy + hh / 2.0);
+    rt.pointer_move(cx, cy);
+    crate::tests::frames(&mut rt, 1);
+    assert_eq!(rt.cursor(), Cursor::ResizeColumn);
+    rt.pointer_down(cx, cy);
+    crate::tests::frames(&mut rt, 1);
+    rt.pointer_move(cx + 60.0, cy);
+    crate::tests::frames(&mut rt, 1);
+    assert_eq!(element(&rt, row_name).rect[2], initial_name_w);
+    assert!(has(&rt, "compact-topic-divider/resize-guide"));
+    rt.pointer_up(cx + 60.0, cy);
+    settle(&mut rt);
+
+    let wider = initial_name_w + 60.0;
+    assert_eq!(element(&rt, row_name).rect[2], wider);
+    assert_eq!(element(&rt, row_preview).rect[2], initial_preview_w - 60.0);
+    assert_eq!(
+        rt.state.shared.prefs.compact_topic_name_width,
+        Some(wider as u16)
+    );
+    assert_eq!(
+        crate::intent::test_support::settings_changes(&rt.state),
+        [crate::SettingsChange::CompactTopicNameWidth(Some(
+            wider as u16
+        ))]
+    );
+    assert_audit_clean(&rt, "compact divider resized");
+
+    // Dragging to the left limit shows the rightward cursor; to the right limit, leftward.
+    for (dx, limit_cursor, expected_w) in [
+        (-240.0, Cursor::ResizeE, COMPACT_TOPIC_NAME_MIN_WIDTH),
+        (600.0, Cursor::ResizeW, 480.0),
+    ] {
+        let [hx, hy, hw, hh] = element(&rt, handle_key).rect;
+        let (cx, cy) = (hx + hw / 2.0, hy + hh / 2.0);
+        rt.pointer_move(cx, cy);
+        crate::tests::frames(&mut rt, 1);
+        rt.pointer_down(cx, cy);
+        crate::tests::frames(&mut rt, 1);
+        rt.pointer_move(cx + dx, cy);
+        crate::tests::frames(&mut rt, 1);
+        assert_eq!(rt.cursor(), limit_cursor, "during drag {dx}");
+        rt.pointer_up(cx + dx, cy);
+        settle(&mut rt);
+        assert_eq!(element(&rt, row_name).rect[2], expected_w);
+        let [hx, hy, hw, hh] = element(&rt, handle_key).rect;
+        rt.pointer_move(hx + hw / 2.0, hy + hh / 2.0);
+        crate::tests::frames(&mut rt, 1);
+        assert_eq!(rt.cursor(), limit_cursor, "at rest {dx}");
+    }
+
+    // Escape keeps the previous width.
+    let before_escape = element(&rt, row_name).rect[2];
+    let [hx, hy, hw, hh] = element(&rt, handle_key).rect;
+    let (cx, cy) = (hx + hw / 2.0, hy + hh / 2.0);
+    rt.pointer_move(cx, cy);
+    crate::tests::frames(&mut rt, 1);
+    rt.pointer_down(cx, cy);
+    crate::tests::frames(&mut rt, 1);
+    rt.pointer_move(cx - 100.0, cy);
+    crate::tests::frames(&mut rt, 1);
+    press(&mut rt, Key::Escape);
+    rt.pointer_up(cx - 100.0, cy);
+    settle(&mut rt);
+    assert_eq!(element(&rt, row_name).rect[2], before_escape);
+
+    // Double-click resets to default (`None`).
+    rt.state.drain_intents();
+    crate::tests::frames(&mut rt, 120);
+    for _ in 0..2 {
+        let [hx, hy, hw, hh] = element(&rt, handle_key).rect;
+        let (cx, cy) = (hx + hw / 2.0, hy + hh / 2.0);
+        rt.pointer_move(cx, cy);
+        crate::tests::frames(&mut rt, 1);
+        rt.pointer_down(cx, cy);
+        crate::tests::frames(&mut rt, 1);
+        rt.pointer_up(cx, cy);
+        crate::tests::frames(&mut rt, 1);
+    }
+    settle(&mut rt);
+    assert_eq!(element(&rt, row_name).rect[2], COMPACT_TOPIC_NAME_DEFAULT);
+    assert_eq!(rt.state.shared.prefs.compact_topic_name_width, None);
+
+    // A narrow window clamps the column so the preview keeps room.
+    rt.update(|v, _| v.shared.prefs.compact_topic_name_width = Some(480));
+    resize(&mut rt, (700.0, 760.0));
+    assert_audit_clean(&rt, "compact divider narrow");
+    assert!(element(&rt, row_name).rect[2] < 480.0);
+    assert!(element(&rt, row_preview).rect[2] > 0.0);
+
+    // Mouse wheel events over the divider handle still scroll the compact Topic list.
+    resize(&mut rt, (1280.0, 200.0));
+    let before_y = element(&rt, row_name).rect[1];
+    let [hx, hy, hw, hh] = element(&rt, handle_key).rect;
+    let (cx, cy) = (hx + hw / 2.0, hy + hh / 2.0);
+    rt.pointer_move(cx, cy);
+    for _ in 0..10 {
+        rt.wheel(cx, cy, -40.0);
+        rt.frame(1.0 / 60.0);
+    }
+    settle(&mut rt);
+    assert!(
+        element(&rt, row_name).rect[1] < before_y,
+        "wheel over divider should scroll the list"
+    );
 }

@@ -712,7 +712,16 @@ pub(crate) const SIDEBAR_WIDTH: f32 = 252.0;
 pub(crate) const SIDEBAR_MAX_FRACTION: f32 = 0.45;
 /// The narrowest and widest the user can make the sidebar and the Inbox's list. At 180 points the
 /// sidebar's header still has room for its three buttons and the start of the Organization's name.
-pub use zmodel::{PANE_MAX_WIDTH, PANE_MIN_WIDTH};
+pub use zmodel::{
+    COMPACT_TOPIC_NAME_DEFAULT, COMPACT_TOPIC_NAME_MAX_WIDTH, COMPACT_TOPIC_NAME_MIN_WIDTH,
+    PANE_MAX_WIDTH, PANE_MIN_WIDTH,
+};
+/// Room reserved for padding, gaps, preview, timestamp, and unread badge beside the compact Topic
+/// name column.
+pub(crate) const COMPACT_BODY_MIN_WIDTH: f32 = 200.0;
+/// Horizontal padding and column gap of a row in the compact Channel view.
+pub(crate) const COMPACT_ROW_PAD: f32 = 20.0;
+pub(crate) const COMPACT_ROW_GAP: f32 = 12.0;
 /// What widening the sidebar or the Inbox's list leaves for the pane beside it: enough for a
 /// message's sender, time, and actions on one line.
 pub(crate) const CONVERSATION_MIN_WIDTH: f32 = 420.0;

@@ -29,7 +29,8 @@ pub use outbox::{
 };
 pub use pages::HistoryPage;
 pub use prefs::{
-    BackgroundError, BackgroundStrength, BackgroundStyle, FONT_SIZE_DEFAULT, FONT_SIZE_MAX,
+    BackgroundError, BackgroundStrength, BackgroundStyle, COMPACT_TOPIC_NAME_DEFAULT,
+    COMPACT_TOPIC_NAME_MAX_WIDTH, COMPACT_TOPIC_NAME_MIN_WIDTH, FONT_SIZE_DEFAULT, FONT_SIZE_MAX,
     FONT_SIZE_MIN, FONT_SIZE_STEP, PANE_MAX_WIDTH, PANE_MIN_WIDTH, ThemeMode, ThemePreset,
     UpdateFrequency, UpdateMode, UserPreferences,
 };

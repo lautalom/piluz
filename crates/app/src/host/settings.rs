@@ -27,13 +27,35 @@ pub(super) fn load(data_dir: &Path) -> AppSettings {
             "the saved language is not one of this version's"
         );
     }
-    for (setting, width) in [
-        ("sidebar_width", settings.prefs.sidebar_width),
-        ("dm_list_width", settings.prefs.dm_list_width),
+    for (setting, width, clamped) in [
+        (
+            "sidebar_width",
+            settings.prefs.sidebar_width,
+            settings
+                .prefs
+                .sidebar_width
+                .map(UserPreferences::clamp_pane_width),
+        ),
+        (
+            "dm_list_width",
+            settings.prefs.dm_list_width,
+            settings
+                .prefs
+                .dm_list_width
+                .map(UserPreferences::clamp_pane_width),
+        ),
+        (
+            "compact_topic_name_width",
+            settings.prefs.compact_topic_name_width,
+            settings
+                .prefs
+                .compact_topic_name_width
+                .map(UserPreferences::clamp_compact_topic_name_width),
+        ),
     ] {
-        let Some(value) = width else { continue };
-        let used = UserPreferences::clamp_pane_width(value);
-        if used != f32::from(value) {
+        if let (Some(value), Some(used)) = (width, clamped)
+            && used != f32::from(value)
+        {
             tracing::warn!(setting, value, used, "a saved pane width is out of range");
         }
     }
@@ -364,6 +386,29 @@ mod tests {
                 format!("setting=\"sidebar_width\" value={invalid} used=\"default width\"");
             assert!(log.contains(&warned), "{log}");
         }
+        Ok(())
+    }
+
+    #[test]
+    fn an_invalid_compact_topic_name_width_is_logged_as_out_of_range()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let dir = tempfile::tempdir()?;
+        fs::write(
+            dir.path().join(AppSettings::FILE_NAME),
+            r#"{"compact_topic_name_width": 40}"#,
+        )?;
+        let log = dir.path().join("log");
+        let subscriber = zplatform::logging::build_redacting_subscriber(
+            fs::File::create(&log)?,
+            tracing::level_filters::LevelFilter::WARN,
+        );
+        let settings = tracing::subscriber::with_default(subscriber, || load(dir.path()));
+        assert_eq!(settings.prefs.compact_topic_name_width, Some(40));
+        let log = fs::read_to_string(log)?;
+        assert!(
+            log.contains("setting=\"compact_topic_name_width\" value=40 used=80"),
+            "{log}"
+        );
         Ok(())
     }
 

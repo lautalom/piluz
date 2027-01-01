@@ -41,6 +41,9 @@ pub enum SettingsChange {
     SidebarWidth(Option<u16>),
     /// The width in points of the Inbox's list, or `None` for the default.
     DmListWidth(Option<u16>),
+    /// The width in points of the Topic name column in the compact Channel view, or `None` for
+    /// the default.
+    CompactTopicNameWidth(Option<u16>),
     /// The UI font size as a percentage, or `None` for 100%.
     FontSize(Option<u16>),
     /// The chosen system font family name, or `None` for the default font.
@@ -69,6 +72,7 @@ impl SettingsChange {
             Self::Locale(locale) => prefs.locale.clone_from(locale),
             Self::SidebarWidth(width) => prefs.sidebar_width = *width,
             Self::DmListWidth(width) => prefs.dm_list_width = *width,
+            Self::CompactTopicNameWidth(width) => prefs.compact_topic_name_width = *width,
             Self::FontSize(pct) => prefs.font_size_percent = *pct,
             Self::FontFamily(family) => prefs.font_family.clone_from(family),
             Self::EditEnterAddsLine(adds_line) => prefs.edit_enter_adds_line = *adds_line,

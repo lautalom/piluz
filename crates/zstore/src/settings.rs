@@ -169,6 +169,12 @@ struct RawAppSettings {
         skip_serializing_if = "is_default"
     )]
     compact_topics: bool,
+    #[serde(
+        default,
+        deserialize_with = "compact_topic_name_width_or_default",
+        skip_serializing_if = "Option::is_none"
+    )]
+    compact_topic_name_width: Option<u16>,
     #[serde(default, deserialize_with = "or_default")]
     update_mode: UpdateMode,
     #[serde(default, deserialize_with = "or_default")]
@@ -202,6 +208,7 @@ impl Serialize for AppSettings {
             background: self.prefs.background,
             background_strength: self.prefs.background_strength,
             compact_topics: self.prefs.compact_topics,
+            compact_topic_name_width: self.prefs.compact_topic_name_width,
             update_mode: self.prefs.update_mode,
             update_frequency: self.prefs.update_frequency,
             last_update_check_unix: self.last_update_check_unix,
@@ -228,6 +235,7 @@ impl<'de> Deserialize<'de> for AppSettings {
                 background: raw.background,
                 background_strength: raw.background_strength,
                 compact_topics: raw.compact_topics,
+                compact_topic_name_width: raw.compact_topic_name_width,
                 update_mode: raw.update_mode,
                 update_frequency: raw.update_frequency,
             },
@@ -247,6 +255,12 @@ fn sidebar_width_or_default<'de, D: Deserializer<'de>>(json: D) -> Result<Option
 
 fn dm_list_width_or_default<'de, D: Deserializer<'de>>(json: D) -> Result<Option<u16>, D::Error> {
     valid_or_default("dm_list_width", "default width", json)
+}
+
+fn compact_topic_name_width_or_default<'de, D: Deserializer<'de>>(
+    json: D,
+) -> Result<Option<u16>, D::Error> {
+    valid_or_default("compact_topic_name_width", "default width", json)
 }
 
 fn font_size_percent_or_default<'de, D: Deserializer<'de>>(
@@ -367,6 +381,7 @@ mod tests {
                     background: BackgroundStyle::Mesh,
                     background_strength: BackgroundStrength::Vivid,
                     compact_topics: true,
+                    compact_topic_name_width: Some(260),
                     update_mode: UpdateMode::Manual,
                     update_frequency: UpdateFrequency::SevenDays,
                 },
@@ -454,6 +469,7 @@ mod tests {
                 locale: Some("es".to_owned()),
                 sidebar_width: Some(311),
                 dm_list_width: Some(205),
+                compact_topic_name_width: Some(260),
                 edit_enter_adds_line: true,
                 ..UserPreferences::default()
             },
@@ -482,6 +498,18 @@ mod tests {
                 ..saved.clone()
             };
             assert_eq!(load_with("dm_list_width", invalid)?, expected, "{invalid}");
+            let expected = AppSettings {
+                prefs: UserPreferences {
+                    compact_topic_name_width: None,
+                    ..saved.prefs.clone()
+                },
+                ..saved.clone()
+            };
+            assert_eq!(
+                load_with("compact_topic_name_width", invalid)?,
+                expected,
+                "{invalid}"
+            );
         }
         let expected = AppSettings {
             prefs: UserPreferences {
