@@ -9,21 +9,24 @@ use zmodel::{
 };
 
 use crate::dm_inbox::format_compact_time;
-use crate::i18n::t;
+use crate::i18n::{Tr, t};
 use crate::pane_resize::compact_topic_divider;
 use crate::shortcuts;
 use crate::state::{
-    ChannelTopicRow, HasViewState, MESSAGE_LIST, PiluzViewState, RowStart, display_topic,
+    ChannelTopicRow, HasViewState, MESSAGE_LIST, MessageRow, PiluzViewState, RowStart,
+    display_topic,
 };
 use crate::theme::{BODY, BODY_STRONG, COMPACT_ROW_GAP, COMPACT_ROW_PAD, HEADING, Palette, SMALL};
-use crate::view::{current_unix_secs, go_to_conversation, message_row, unread_badge, with_unread};
+use crate::view::{
+    current_unix_secs, go_to_conversation, leave_for, message_row, unread_badge, with_unread,
+};
 use crate::virtual_views::pane_message;
 
 /// Estimated height of a Topic with its first message, for rows not measured yet.
 const ESTIMATED_TOPIC: f32 = 120.0;
 
-/// The height of a Topic in the compact list.
-const COMPACT_TOPIC: f32 = 36.0;
+/// The height of a row in the compact list.
+pub(crate) const COMPACT_ROW: f32 = 36.0;
 
 /// A longer first message is cut here, so that the next Topics stay in reach.
 const MAX_START_HEIGHT: f32 = 240.0;
@@ -43,9 +46,18 @@ impl PiluzViewState {
         }
     }
 
-    /// Whether the main pane lists a Channel's Topics one line each.
-    pub(crate) fn lists_topics_compactly(&self) -> bool {
-        self.shared.prefs.compact_topics && self.open_channel_view().is_some()
+    /// Whether the main pane is a browsable list of Topics or feed items that supports the
+    /// compact (one-line) form: a Channel's Topic list or the Combined Feed.
+    pub(crate) fn supports_compact_list(&self) -> bool {
+        matches!(
+            self.active_view,
+            Some(ActiveView::Channel(_) | ActiveView::CombinedFeed)
+        )
+    }
+
+    /// Whether the main pane lists rows one line each instead of drawing full messages.
+    pub(crate) fn lists_compactly(&self) -> bool {
+        self.shared.prefs.compact_topics && self.supports_compact_list()
     }
 
     /// The name of a Channel the user is subscribed to.
@@ -187,6 +199,154 @@ fn topic_row<S: HasViewState>(
         .child(start)
 }
 
+/// Fields shared by one-line rows in the compact Channel and Combined Feed views.
+pub(crate) struct CompactRow<'a> {
+    pub(crate) key: String,
+    pub(crate) label: String,
+    pub(crate) name: &'a str,
+    pub(crate) name_width: f32,
+    pub(crate) strong: bool,
+    pub(crate) muted: bool,
+    pub(crate) preview: String,
+    pub(crate) time: Option<String>,
+    pub(crate) unread: usize,
+    pub(crate) selected: bool,
+}
+
+pub(crate) fn compact_list_version(
+    v: &PiluzViewState,
+    is_dark: bool,
+    one_line: bool,
+    name_width: f32,
+) -> u64 {
+    v.messages_version
+        ^ v.theme_version(is_dark)
+        ^ (u64::from(one_line) << 63)
+        ^ if one_line {
+            u64::from(name_width.round() as u16) << 32
+        } else {
+            0
+        }
+}
+
+pub(crate) fn message_preview(tr: Tr, m: &MessageRow) -> String {
+    let body = m.body.preview_text(t!(tr, "doc.spoiler"));
+    format!("{}: {}", m.sender, dm_preview_snippet(&body))
+}
+
+pub(crate) fn compact_label(
+    tr: Tr,
+    name: &str,
+    unread: usize,
+    preview: &str,
+    time: Option<&str>,
+) -> String {
+    let mut label = with_unread(tr, name, unread);
+    for part in [Some(preview), time].into_iter().flatten() {
+        label.push_str(", ");
+        label.push_str(part);
+    }
+    label
+}
+
+pub(crate) fn compact_row<S: HasViewState>(
+    p: &Palette,
+    item: CompactRow<'_>,
+    on_press: impl Fn(&mut S, &mut Tx) + 'static,
+) -> El {
+    row()
+        .key(item.key)
+        .role("button")
+        .help(item.label.clone())
+        .label(item.label)
+        .checked(item.selected)
+        .w_full()
+        .h(COMPACT_ROW)
+        .px(COMPACT_ROW_PAD)
+        .gap(COMPACT_ROW_GAP)
+        .center_y()
+        .border_sides([0.0, 0.0, 1.0, 0.0], p.hairline)
+        .fill(if item.selected {
+            p.raised
+        } else {
+            p.row_content
+        })
+        .hover(p.raised)
+        .on_press(on_press)
+        .child(
+            text(item.name.to_owned())
+                .key("name")
+                .font(if item.strong { BODY_STRONG } else { BODY })
+                .color(if item.muted { p.text_faint } else { p.text })
+                .dir(Direction::Auto)
+                .w(item.name_width)
+                .shrink()
+                .min_w(0.0)
+                .truncate()
+                .a11y_hidden(),
+        )
+        .child(
+            text(item.preview)
+                .key("preview")
+                .font(SMALL)
+                .color(p.text_muted)
+                .dir(Direction::Auto)
+                .grow(1.0)
+                .min_w(0.0)
+                .truncate()
+                .a11y_hidden(),
+        )
+        .children(item.time.map(|time| {
+            text(time)
+                .key("time")
+                .font(SMALL)
+                .color(p.text_faint)
+                .shrink_by(0.0)
+                .a11y_hidden()
+        }))
+        .children(unread_badge(p, item.unread))
+}
+
+/// A message on one line in the compact Combined Feed: its Conversation, who sent it, how it
+/// begins, and when.
+pub(crate) fn compact_message_row<S: HasViewState>(
+    p: &Palette,
+    v: &PiluzViewState,
+    m: &MessageRow,
+    now_secs: i64,
+    name_width: f32,
+) -> El {
+    let tr = v.tr();
+    let selected = v
+        .selected_message_index
+        .and_then(|i| v.conversation.messages.get(i))
+        .is_some_and(|s| s.id == m.id && s.origin == m.origin);
+    let preview = message_preview(tr, m);
+    let time = format_compact_time(tr, m.timestamp, now_secs, v.timestamp_tz);
+    let name = m.conversation_label.as_str();
+    let label = compact_label(tr, name, usize::from(m.unread), &preview, Some(&time));
+    let open = m.open_action();
+    compact_row::<S>(
+        p,
+        CompactRow {
+            key: format!("msg-{}", m.id.0),
+            label,
+            name,
+            name_width,
+            strong: m.unread,
+            muted: false,
+            preview,
+            time: Some(time),
+            unread: 0,
+            selected,
+        },
+        move |s: &mut S, tx: &mut Tx| {
+            leave_for(s.view_state_mut(), open.clone());
+            tx.blur();
+        },
+    )
+}
+
 /// A Topic on one line: its name, who started it, how the first message begins, and when.
 fn compact_topic_row<S: HasViewState>(
     v: &PiluzViewState,
@@ -207,68 +367,28 @@ fn compact_topic_row<S: HasViewState>(
     let message = at.and_then(|at| v.conversation.messages.get(at));
     let selected = at.is_some() && v.selected_message_index == at;
     let preview = match message {
-        Some(m) => {
-            let body = m.body.preview_text(t!(tr, "doc.spoiler"));
-            format!("{}: {}", m.sender, dm_preview_snippet(&body))
-        }
+        Some(m) => message_preview(tr, m),
         None => start_note(v, t.start).to_owned(),
     };
     let time = message.map(|m| format_compact_time(tr, m.timestamp, now_secs, v.timestamp_tz));
     let name = display_topic(tr, &t.topic);
-    let mut label = with_unread(tr, name, t.unread);
-    for part in [Some(&preview), time.as_ref()].into_iter().flatten() {
-        label.push_str(", ");
-        label.push_str(part);
-    }
-    row()
-        .key(topic_key(&t.topic))
-        .role("button")
-        .label(label)
-        .checked(selected)
-        .w_full()
-        .h(COMPACT_TOPIC)
-        .px(COMPACT_ROW_PAD)
-        .gap(COMPACT_ROW_GAP)
-        .center_y()
-        .border_sides([0.0, 0.0, 1.0, 0.0], p.hairline)
-        .fill(if selected { p.raised } else { p.row_content })
-        .hover(p.raised)
-        .on_press(open_topic::<S>(ConversationKey::channel_topic(
-            id,
-            t.topic.clone(),
-        )))
-        .child(
-            text(name.to_owned())
-                .key("name")
-                .font(if t.unread > 0 { BODY_STRONG } else { BODY })
-                .color(if t.muted { p.text_faint } else { p.text })
-                .dir(Direction::Auto)
-                .w(name_width)
-                .shrink()
-                .min_w(0.0)
-                .truncate()
-                .a11y_hidden(),
-        )
-        .child(
-            text(preview)
-                .key("preview")
-                .font(SMALL)
-                .color(p.text_muted)
-                .dir(Direction::Auto)
-                .grow(1.0)
-                .min_w(0.0)
-                .truncate()
-                .a11y_hidden(),
-        )
-        .children(time.map(|time| {
-            text(time)
-                .key("time")
-                .font(SMALL)
-                .color(p.text_faint)
-                .shrink_by(0.0)
-                .a11y_hidden()
-        }))
-        .children(unread_badge(&p, t.unread))
+    let label = compact_label(tr, name, t.unread, &preview, time.as_deref());
+    compact_row::<S>(
+        &p,
+        CompactRow {
+            key: topic_key(&t.topic),
+            label,
+            name,
+            name_width,
+            strong: t.unread > 0,
+            muted: t.muted,
+            preview,
+            time,
+            unread: t.unread,
+            selected,
+        },
+        open_topic::<S>(ConversationKey::channel_topic(id, t.topic.clone())),
+    )
 }
 
 /// Cuts the text of a long first message.
@@ -347,14 +467,7 @@ pub(crate) fn channel_view<S: HasViewState>(
     let one_line = v.shared.prefs.compact_topics;
     let name_width = v.compact_topic_name_width_in(main_width);
     // Rows are drawn again in the other form. The list keeps its key, and so its place.
-    let version = v.messages_version
-        ^ v.theme_version(palette.is_dark)
-        ^ (u64::from(one_line) << 63)
-        ^ if one_line {
-            u64::from(name_width.round() as u16) << 32
-        } else {
-            0
-        };
+    let version = compact_list_version(v, palette.is_dark, one_line, name_width);
     let now_secs = v.timestamp_now_secs.unwrap_or_else(current_unix_secs);
     let list = col()
         .key(MESSAGE_LIST)
@@ -374,7 +487,7 @@ pub(crate) fn channel_view<S: HasViewState>(
                 .virtual_rows::<S>(
                     v.conversation.topics.len(),
                     if one_line {
-                        COMPACT_TOPIC
+                        COMPACT_ROW
                     } else {
                         ESTIMATED_TOPIC
                     },
@@ -403,7 +516,7 @@ pub(crate) fn channel_view<S: HasViewState>(
                 p,
                 v,
                 main_width,
-                v.conversation.topics.len() as f32 * COMPACT_TOPIC,
+                v.conversation.topics.len() as f32 * COMPACT_ROW,
             )
         })
         .flatten();

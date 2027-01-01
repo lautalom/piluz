@@ -1506,7 +1506,7 @@ fn dm_thread_pane<S: HasViewState>(
                 if v.conversation.messages.is_empty() && v.conversation.outbox.is_empty() {
                     empty_state(p, v)
                 } else {
-                    message_list::<S>(p, v, touch)
+                    message_list::<S>(p, v, 0.0, touch)
                 },
             ),
         None => pane.child(start_conversation::<S>(p, tr)),

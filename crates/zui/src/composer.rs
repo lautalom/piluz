@@ -384,7 +384,7 @@ impl PiluzViewState {
     /// to another view.
     pub(crate) fn edit_box_shown(&self) -> bool {
         !self.sidebar_covers_conversation()
-            && !self.lists_topics_compactly()
+            && !self.lists_compactly()
             && self
                 .edit_box
                 .message_id
