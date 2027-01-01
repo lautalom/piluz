@@ -137,6 +137,7 @@ impl PiluzViewState {
         let had_message_menu = matches!(self.overlay, Some(ActiveOverlay::MessageMenu(_)));
         let had_viewer = self.image_viewer().is_some();
         self.overlay = None;
+        self.avatar_picker_open = false;
         if had_viewer {
             // The large image goes, which can make room for one it pushed out.
             self.prune_media();

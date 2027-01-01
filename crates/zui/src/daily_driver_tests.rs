@@ -979,6 +979,9 @@ fn every_part_of_settings_works() {
     );
 
     click(&mut rt, "settings-tab-account");
+    let [bx, by, bw, bh] = element(&rt, "settings-body").rect;
+    rt.wheel(bx + bw / 2.0, by + bh / 2.0, -400.0);
+    settle(&mut rt);
     click(&mut rt, "settings-allow-links");
     assert_eq!(
         crate::intent::test_support::last_url_scheme_action(&rt.state),

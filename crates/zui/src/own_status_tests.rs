@@ -2,8 +2,8 @@
 
 use rune::{Key, Runtime, TextEdit};
 use zmodel::{
-    AccountState, AppState, ConnectionState, OwnUpdateError, OwnUpdateState, StatusEmoji, UiAction,
-    UserStatus,
+    AccountState, AppState, AvatarCharacter, AvatarColor, AvatarShape, ConnectionState,
+    OwnUpdateError, OwnUpdateState, PresetAvatar, StatusEmoji, UiAction, UserStatus,
 };
 
 use crate::i18n::translated_and_english_locales;
@@ -11,6 +11,7 @@ use crate::intent::test_support::{drain_ui_actions, ui_actions};
 use crate::layout_tests::{
     SHORT, TILED, assert_audit_clean, element, press, settle, show, sized, type_text, within,
 };
+use crate::own_status::{OWN_STATUS_HEADER_AVATAR, OWN_STATUS_ROW_AVATAR};
 use crate::polish_tests::checked;
 use crate::{PiluzViewState, demo_channels_app_state};
 
@@ -88,7 +89,17 @@ fn the_sidebar_row_says_how_others_see_the_user() {
             format!("{}, {shown}", name(&app))
         };
         assert_eq!(label(&rt, TRIGGER), expected);
-        assert_eq!(has(&rt, "/own-status/dot"), !shown.is_empty());
+        assert!(has(&rt, "/own-status/avatar"));
+        let avatar_rect = element(&rt, "/own-status/avatar").rect;
+        assert!(
+            (avatar_rect[2] - OWN_STATUS_ROW_AVATAR).abs() < 0.5
+                && (avatar_rect[3] - OWN_STATUS_ROW_AVATAR).abs() < 0.5,
+            "sidebar avatar size {avatar_rect:?}"
+        );
+        assert_eq!(
+            has(&rt, "/own-status/avatar/presence/dot"),
+            !shown.is_empty()
+        );
 
         let app = app_with(|a| {
             change(a);
@@ -438,6 +449,88 @@ fn the_controls_fit_in_every_locale() {
                 }
                 assert_audit_clean(&rt, &what);
             }
+        }
+    }
+}
+
+#[test]
+fn own_status_header_preview_and_inline_avatar_picker_work() {
+    let app = app_with(|_| {});
+    let account = app.accounts[0].id.clone();
+    let mut rt = window(&app);
+
+    // Sidebar footer starts with initials avatar.
+    assert!(has(&rt, "/own-status/avatar/face/initials"));
+    click(&mut rt, TRIGGER);
+    assert!(has(&rt, PANEL));
+
+    // Dialog header shows enlarged preview avatar (52x52) with presence overlay and customize button.
+    let header_avatar = element(&rt, "/own-status-profile/summary/avatar").rect;
+    assert!(
+        (header_avatar[2] - OWN_STATUS_HEADER_AVATAR).abs() < 0.5
+            && (header_avatar[3] - OWN_STATUS_HEADER_AVATAR).abs() < 0.5,
+        "header avatar {header_avatar:?}"
+    );
+    assert!(has(&rt, "/own-status-profile/summary/avatar/presence/dot"));
+    assert!(!has(&rt, "/own-status-avatar"));
+
+    // Expand inline avatar picker and customize character, color, and shape.
+    click(&mut rt, "/own-status-avatar-toggle");
+    assert!(has(&rt, "/own-status-avatar"));
+    click(&mut rt, "/own-status-avatar-char-robot");
+    click(&mut rt, "/own-status-avatar-color-teal");
+    click(&mut rt, "/own-status-avatar-shape-rounded-square");
+
+    let expected = PresetAvatar {
+        character: AvatarCharacter::Robot,
+        color: AvatarColor::Teal,
+        shape: AvatarShape::RoundedSquare,
+    };
+    assert_eq!(
+        rt.state.shared.prefs.default_avatar(&account),
+        Some(expected)
+    );
+    assert!(has(&rt, "/own-status/avatar/preset/character"));
+    assert!(has(
+        &rt,
+        "/own-status-profile/summary/avatar/preset/character"
+    ));
+
+    // Reset back to initials clears the preset in both dialog and sidebar.
+    click(&mut rt, "/own-status-avatar-reset");
+    assert_eq!(rt.state.shared.prefs.default_avatar(&account), None);
+    assert!(has(&rt, "/own-status/avatar/face/initials"));
+    assert!(has(&rt, "/own-status-profile/summary/avatar/face/initials"));
+}
+
+#[test]
+fn own_status_inline_avatar_picker_fits_narrow_and_150_zoom_in_every_locale() {
+    let narrow_380 = (380.0, 508.0);
+    for (size, zoom) in [(TILED, None), (narrow_380, Some(150))] {
+        let mut rt = sized(PiluzViewState::default(), size);
+        for locale in translated_and_english_locales() {
+            let app = app_with(|_| {});
+            let account = app.accounts[0].id.clone();
+            let mut v = PiluzViewState::from_app_state(&app);
+            v.set_locale(locale);
+            v.shared.prefs.font_size_percent = zoom;
+            v.shared.prefs.set_default_avatar(
+                &account,
+                Some(PresetAvatar {
+                    character: AvatarCharacter::Octopus,
+                    color: AvatarColor::Plum,
+                    shape: AvatarShape::RoundedSquare,
+                }),
+            );
+            v.sync_from_app_state(&app);
+            v.open_overlay(crate::overlay::ActiveOverlay::OwnStatus);
+            v.avatar_picker_open = true;
+            show(&mut rt, v);
+            let what = format!("{size:?} zoom={zoom:?} {locale}");
+            let card = element(&rt, PANEL).rect;
+            let win = [0.0, 0.0, size.0, size.1];
+            assert!(within(card, win), "{what}: {card:?}");
+            assert_audit_clean(&rt, &what);
         }
     }
 }

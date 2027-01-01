@@ -215,6 +215,11 @@ mod tests {
             SettingsChange::ChannelIndicatorStyle(zmodel::ChannelIndicatorStyle::ColoredName),
         );
         let acct_id = zmodel::AccountId("acct-1".to_owned());
+        let preset_avatar = zmodel::PresetAvatar {
+            character: zmodel::AvatarCharacter::Astronaut,
+            color: zmodel::AvatarColor::Ocean,
+            shape: zmodel::AvatarShape::RoundedSquare,
+        };
         change(
             &mut first,
             SettingsChange::ChannelEmoji {
@@ -229,6 +234,13 @@ mod tests {
                 account_id: acct_id.clone(),
                 channel_id: zmodel::ChannelId(8),
                 marker: zmodel::ChannelMarker::Diamond,
+            },
+        );
+        change(
+            &mut first,
+            SettingsChange::DefaultAvatar {
+                account_id: acct_id.clone(),
+                preset: Some(preset_avatar),
             },
         );
         assert_eq!(
@@ -255,7 +267,11 @@ mod tests {
                     )]),
                     channel_markers: std::collections::BTreeMap::from([(
                         "acct-1:8".to_owned(),
-                        zmodel::ChannelMarker::Diamond
+                        zmodel::ChannelMarker::Diamond,
+                    )]),
+                    default_avatars: std::collections::BTreeMap::from([(
+                        "acct-1".to_owned(),
+                        preset_avatar,
                     )]),
                     ..UserPreferences::default()
                 },
@@ -288,7 +304,11 @@ mod tests {
                 )]),
                 channel_markers: std::collections::BTreeMap::from([(
                     "acct-1:8".to_owned(),
-                    zmodel::ChannelMarker::Diamond
+                    zmodel::ChannelMarker::Diamond,
+                )]),
+                default_avatars: std::collections::BTreeMap::from([(
+                    "acct-1".to_owned(),
+                    preset_avatar,
                 )]),
                 ..UserPreferences::default()
             }
@@ -329,9 +349,16 @@ mod tests {
         change(
             &mut second,
             SettingsChange::ChannelMarker {
-                account_id: acct_id,
+                account_id: acct_id.clone(),
                 channel_id: zmodel::ChannelId(8),
                 marker: zmodel::ChannelMarker::Default,
+            },
+        );
+        change(
+            &mut second,
+            SettingsChange::DefaultAvatar {
+                account_id: acct_id,
+                preset: None,
             },
         );
         let json = fs::read_to_string(dir.path().join(AppSettings::FILE_NAME))?;
@@ -339,6 +366,7 @@ mod tests {
             !json.contains("sidebar_width")
                 && !json.contains("channel_emojis")
                 && !json.contains("channel_markers")
+                && !json.contains("default_avatars")
                 && json.contains("dm_list_width")
         );
         Ok(())
@@ -401,6 +429,57 @@ mod tests {
             std::collections::BTreeMap::from([("acct-2:9".to_owned(), "🚀".to_owned())])
         );
         assert_eq!(h.view.shared.prefs, loaded.prefs);
+        Ok(())
+    }
+
+    #[test]
+    fn removing_an_account_clears_its_default_avatar() -> Result<(), StoreError> {
+        let dir = tempfile::tempdir()?;
+        let mut h = host(dir.path());
+        let a1 = zmodel::AccountId("acct-1".to_owned());
+        let a2 = zmodel::AccountId("acct-2".to_owned());
+        h.app_state.accounts.push(zmodel::AccountState::new(
+            a1.clone(),
+            "https://one.example.test",
+        ));
+        h.app_state.accounts.push(zmodel::AccountState::new(
+            a2.clone(),
+            "https://two.example.test",
+        ));
+        let cat = zmodel::PresetAvatar {
+            character: zmodel::AvatarCharacter::Cat,
+            color: zmodel::AvatarColor::Berry,
+            shape: zmodel::AvatarShape::Circle,
+        };
+        let owl = zmodel::PresetAvatar {
+            character: zmodel::AvatarCharacter::Owl,
+            color: zmodel::AvatarColor::Forest,
+            shape: zmodel::AvatarShape::RoundedSquare,
+        };
+        change(
+            &mut h,
+            SettingsChange::DefaultAvatar {
+                account_id: a1.clone(),
+                preset: Some(cat),
+            },
+        );
+        change(
+            &mut h,
+            SettingsChange::DefaultAvatar {
+                account_id: a2.clone(),
+                preset: Some(owl),
+            },
+        );
+        h.remove_account_from_main(a1);
+        let loaded = AppSettings::load(dir.path())?;
+        assert_eq!(
+            loaded.prefs.default_avatars,
+            std::collections::BTreeMap::from([("acct-2".to_owned(), owl)])
+        );
+        assert_eq!(
+            h.view.shared.prefs.default_avatars,
+            loaded.prefs.default_avatars
+        );
         Ok(())
     }
 

@@ -63,9 +63,10 @@ pub const DM_INBOX_PREVIEW: usize = 6;
 pub const DM_INBOX_PAGE: usize = 40;
 
 pub use zmodel::{
-    BackgroundError, BackgroundStrength, BackgroundStyle, ChannelIndicatorStyle, ChannelMarker,
-    FONT_SIZE_DEFAULT, FONT_SIZE_MAX, FONT_SIZE_MIN, FONT_SIZE_STEP,
-    SIDEBAR_SECTION_FONT_SIZE_DEFAULT, SIDEBAR_SECTION_FONT_SIZE_MAX,
+    AvatarCharacter, AvatarColor, AvatarShape, BackgroundError, BackgroundStrength,
+    BackgroundStyle, ChannelIndicatorStyle, ChannelMarker, FONT_SIZE_DEFAULT, FONT_SIZE_MAX,
+    FONT_SIZE_MIN, FONT_SIZE_STEP, PresetAvatar, SIDEBAR_SECTION_FONT_SIZE_DEFAULT,
+    SIDEBAR_SECTION_FONT_SIZE_MAX,
     SIDEBAR_SECTION_FONT_SIZE_MIN, SIDEBAR_SECTION_FONT_SIZE_STEP, ThemeMode, ThemePreset,
     UpdateFrequency, UpdateMode, UserPreferences,
 };
@@ -1314,6 +1315,8 @@ pub struct PiluzViewState {
     pub profile: Option<ProfileView>,
     /// The status the user is writing for that Organization.
     pub(crate) status_editor: StatusEditor,
+    /// Whether the inline character avatar picker is expanded inside the OwnStatus dialog.
+    pub(crate) avatar_picker_open: bool,
     /// The file picker for a profile picture could not open.
     pub(crate) picture_picker_failed: bool,
     /// Absolute avatar URLs by the URL the server sent, for the Account in `avatar_realm`.
@@ -1432,6 +1435,7 @@ impl Default for PiluzViewState {
             settings_drag: None,
             profile: None,
             status_editor: StatusEditor::default(),
+            avatar_picker_open: false,
             picture_picker_failed: false,
             avatar_urls: HashMap::new(),
             avatar_realm: String::new(),

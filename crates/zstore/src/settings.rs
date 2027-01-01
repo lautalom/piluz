@@ -7,8 +7,9 @@ use serde::de::DeserializeOwned;
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
 use zmodel::{AccountId, ActiveView, ChannelId, ConversationKey, MessageId};
 pub use zmodel::{
-    BackgroundStrength, BackgroundStyle, ChannelIndicatorStyle, ChannelMarker, ThemeMode,
-    ThemePreset, UpdateFrequency, UpdateMode, UserPreferences,
+    AvatarCharacter, AvatarColor, AvatarShape, BackgroundStrength, BackgroundStyle,
+    ChannelIndicatorStyle, ChannelMarker, PresetAvatar, ThemeMode, ThemePreset, UpdateFrequency,
+    UpdateMode, UserPreferences,
 };
 
 use crate::{StoreError, private};
@@ -190,6 +191,12 @@ struct RawAppSettings {
     channel_markers: BTreeMap<String, ChannelMarker>,
     #[serde(
         default,
+        deserialize_with = "default_avatars_or_default",
+        skip_serializing_if = "BTreeMap::is_empty"
+    )]
+    default_avatars: BTreeMap<String, PresetAvatar>,
+    #[serde(
+        default,
         deserialize_with = "or_default",
         skip_serializing_if = "is_default"
     )]
@@ -242,6 +249,12 @@ impl Serialize for AppSettings {
             channel_indicator_style: self.prefs.channel_indicator_style,
             channel_emojis: self.prefs.channel_emojis.clone(),
             channel_markers: self.prefs.channel_markers.clone(),
+            default_avatars: self
+                .prefs
+                .default_avatars
+                .iter()
+                .filter_map(|(k, v)| Some((k.clone(), v.normalized()?)))
+                .collect(),
             compact_topics: self.prefs.compact_topics,
             compact_topic_name_width: self.prefs.compact_topic_name_width,
             update_mode: self.prefs.update_mode,
@@ -274,6 +287,7 @@ impl<'de> Deserialize<'de> for AppSettings {
                 channel_indicator_style: raw.channel_indicator_style,
                 channel_emojis: raw.channel_emojis,
                 channel_markers: raw.channel_markers,
+                default_avatars: raw.default_avatars,
                 compact_topics: raw.compact_topics,
                 compact_topic_name_width: raw.compact_topic_name_width,
                 update_mode: raw.update_mode,
@@ -365,6 +379,75 @@ fn channel_map_or_default<'de, D: Deserializer<'de>, T>(
             }
             None => tracing::warn!(setting, "ignoring an invalid saved Channel entry"),
         }
+    }
+    Ok(out)
+}
+
+fn default_avatars_or_default<'de, D: Deserializer<'de>>(
+    json: D,
+) -> Result<BTreeMap<String, PresetAvatar>, D::Error> {
+    let value = serde_json::Value::deserialize(json)?;
+    let Some(map) = value.as_object() else {
+        tracing::warn!(
+            setting = "default_avatars",
+            used = "empty",
+            "a saved setting is not valid"
+        );
+        return Ok(BTreeMap::new());
+    };
+    let mut out = BTreeMap::new();
+    for (key, val) in map {
+        let valid_key = !key.is_empty() && !key.chars().any(char::is_control);
+        let Some(obj) = val.as_object().filter(|_| valid_key) else {
+            tracing::warn!(
+                setting = "default_avatars",
+                "ignoring an invalid saved default avatar entry"
+            );
+            continue;
+        };
+        let character = obj
+            .get("character")
+            .and_then(|v| AvatarCharacter::deserialize(v).ok())
+            .filter(|c| *c != AvatarCharacter::Initials);
+        let Some(character) = character else {
+            tracing::warn!(
+                setting = "default_avatars",
+                "ignoring an unknown or default saved avatar character"
+            );
+            continue;
+        };
+        let color = obj
+            .get("color")
+            .and_then(|v| AvatarColor::deserialize(v).ok())
+            .unwrap_or_else(|| {
+                if obj.contains_key("color") {
+                    tracing::warn!(
+                        setting = "default_avatars",
+                        "falling back to default avatar color"
+                    );
+                }
+                AvatarColor::default()
+            });
+        let shape = obj
+            .get("shape")
+            .and_then(|v| AvatarShape::deserialize(v).ok())
+            .unwrap_or_else(|| {
+                if obj.contains_key("shape") {
+                    tracing::warn!(
+                        setting = "default_avatars",
+                        "falling back to default avatar shape"
+                    );
+                }
+                AvatarShape::default()
+            });
+        out.insert(
+            key.clone(),
+            PresetAvatar {
+                character,
+                color,
+                shape,
+            },
+        );
     }
     Ok(out)
 }
@@ -479,6 +562,14 @@ mod tests {
                         "acct-1:8".to_owned(),
                         ChannelMarker::Diamond,
                     )]),
+                    default_avatars: BTreeMap::from([(
+                        "acct-1".to_owned(),
+                        PresetAvatar {
+                            character: AvatarCharacter::Owl,
+                            color: AvatarColor::Teal,
+                            shape: AvatarShape::RoundedSquare,
+                        },
+                    )]),
                     compact_topics: true,
                     compact_topic_name_width: Some(260),
                     update_mode: UpdateMode::Manual,
@@ -580,6 +671,97 @@ mod tests {
 
         let default_json = serde_json::to_string(&AppSettings::default())?;
         assert!(!default_json.contains("sidebar_section_font_size"));
+        Ok(())
+    }
+
+    #[test]
+    fn default_avatars_are_rollback_safe_and_omitted_when_empty() -> Result<(), StoreError> {
+        let dir = tempfile::tempdir()?;
+        let file = dir.path().join(AppSettings::FILE_NAME);
+
+        // Omitted when empty or when only Initials is present.
+        let default_json = serde_json::to_string(&AppSettings::default())?;
+        assert!(!default_json.contains("default_avatars"), "{default_json}");
+        let initials_only = AppSettings {
+            prefs: UserPreferences {
+                default_avatars: BTreeMap::from([("acct-1".to_owned(), PresetAvatar::default())]),
+                ..UserPreferences::default()
+            },
+            ..AppSettings::default()
+        };
+        let initials_json = serde_json::to_string(&initials_only)?;
+        assert!(
+            !initials_json.contains("default_avatars"),
+            "{initials_json}"
+        );
+
+        // Previous release ignores default_avatars cleanly.
+        let saved = AppSettings {
+            prefs: UserPreferences {
+                notifications_muted: true,
+                default_avatars: BTreeMap::from([(
+                    "acct-1".to_owned(),
+                    PresetAvatar {
+                        character: AvatarCharacter::Cat,
+                        color: AvatarColor::Berry,
+                        shape: AvatarShape::RoundedSquare,
+                    },
+                )]),
+                ..UserPreferences::default()
+            },
+            ..AppSettings::default()
+        };
+        let old: Settings031 = serde_json::from_str(&serde_json::to_string(&saved)?)?;
+        assert!(old.notifications_muted);
+
+        // Unknown/malformed character is ignored; unknown color/shape falls back to defaults;
+        // other valid entries and settings survive intact.
+        fs::write(
+            &file,
+            r#"{
+                "notifications_muted": true,
+                "default_avatars": {
+                    "acct-valid": {"character": "fox", "color": "coral", "shape": "rounded_square"},
+                    "acct-future-style": {"character": "penguin", "color": "neon_lime", "shape": "hexagon"},
+                    "acct-future-char": {"character": "dragon", "color": "teal", "shape": "circle"},
+                    "acct-initials": {"character": "initials", "color": "teal", "shape": "circle"},
+                    "acct-bad": "not-an-object",
+                    "": {"character": "bear"}
+                }
+            }"#,
+        )?;
+        let loaded = AppSettings::load(dir.path())?;
+        assert!(loaded.prefs.notifications_muted);
+        assert_eq!(
+            loaded.prefs.default_avatars,
+            BTreeMap::from([
+                (
+                    "acct-valid".to_owned(),
+                    PresetAvatar {
+                        character: AvatarCharacter::Fox,
+                        color: AvatarColor::Coral,
+                        shape: AvatarShape::RoundedSquare,
+                    },
+                ),
+                (
+                    "acct-future-style".to_owned(),
+                    PresetAvatar {
+                        character: AvatarCharacter::Penguin,
+                        color: AvatarColor::Indigo,
+                        shape: AvatarShape::Circle,
+                    },
+                ),
+            ])
+        );
+
+        // Non-object default_avatars falls back to empty without losing other settings.
+        fs::write(
+            &file,
+            r#"{"notifications_muted": true, "default_avatars": ["cat"]}"#,
+        )?;
+        let loaded = AppSettings::load(dir.path())?;
+        assert!(loaded.prefs.notifications_muted);
+        assert!(loaded.prefs.default_avatars.is_empty());
         Ok(())
     }
 

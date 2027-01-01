@@ -546,7 +546,10 @@ fn a_large_organization_keeps_the_lists_and_the_avatars_bounded() {
     v.refresh_dm_inbox();
     assert_eq!(
         v.referenced_media_urls(),
-        ["https://big.zune.test/user_avatars/1/123.png"]
+        [
+            "https://big.zune.test/user_avatars/1/123.png",
+            "https://big.zune.test/user_avatars/1/10.png",
+        ]
     );
     v.clear_dm_inbox_search();
 
@@ -565,10 +568,13 @@ fn a_large_organization_keeps_the_lists_and_the_avatars_bounded() {
         v.referenced_media_urls().len(),
         DM_INBOX_PREVIEW + DM_INBOX_PEOPLE_CAP + 1
     );
-    // Other views load none.
+    // Other views load only the signed-in user's own sidebar footer avatar.
     app.accounts[0].set_active_view(Some(ActiveView::Unread));
     v.sync_from_app_state(&app);
-    assert!(v.referenced_media_urls().is_empty());
+    assert_eq!(
+        v.referenced_media_urls(),
+        ["https://big.zune.test/user_avatars/1/10.png"]
+    );
 
     let mut rt = sized(v, (1024.0, 2_400.0));
     assert!(!has(&rt, "/more-people"), "only under the whole list");

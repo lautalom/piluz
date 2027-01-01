@@ -3336,7 +3336,9 @@ impl AppHost {
             self.clear_pending_seen();
         }
         self.dirty_snapshots.remove(&id);
-        if self.settings.prefs.remove_account_channel_markers(&id) {
+        let removed_markers = self.settings.prefs.remove_account_channel_markers(&id);
+        let removed_avatar = self.settings.prefs.remove_account_default_avatar(&id);
+        if removed_markers || removed_avatar {
             self.apply_settings();
             if !self.offline_scene
                 && let Some(data_dir) = self.vault.data_dir()

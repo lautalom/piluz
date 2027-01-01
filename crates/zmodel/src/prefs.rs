@@ -223,6 +223,119 @@ impl ChannelMarker {
     ];
 }
 
+/// Built-in local character portrait for users without an uploaded profile picture.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum AvatarCharacter {
+    /// No character portrait; fall back to the default avatar or initials.
+    #[default]
+    Initials,
+    Robot,
+    Cat,
+    Owl,
+    Fox,
+    Ghost,
+    Astronaut,
+    Penguin,
+    Bear,
+    Octopus,
+    Sprout,
+}
+
+impl AvatarCharacter {
+    /// The ten selectable character portraits, excluding [`Self::Initials`].
+    pub const CHARACTERS: [Self; 10] = [
+        Self::Robot,
+        Self::Cat,
+        Self::Owl,
+        Self::Fox,
+        Self::Ghost,
+        Self::Astronaut,
+        Self::Penguin,
+        Self::Bear,
+        Self::Octopus,
+        Self::Sprout,
+    ];
+
+    /// All options, starting with [`Self::Initials`].
+    pub const ALL: [Self; 11] = [
+        Self::Initials,
+        Self::Robot,
+        Self::Cat,
+        Self::Owl,
+        Self::Fox,
+        Self::Ghost,
+        Self::Astronaut,
+        Self::Penguin,
+        Self::Bear,
+        Self::Octopus,
+        Self::Sprout,
+    ];
+}
+
+/// Curated high-contrast background color for a local [`PresetAvatar`].
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum AvatarColor {
+    #[default]
+    Indigo,
+    Berry,
+    Teal,
+    Amber,
+    Ocean,
+    Plum,
+    Forest,
+    Coral,
+}
+
+impl AvatarColor {
+    pub const ALL: [Self; 8] = [
+        Self::Indigo,
+        Self::Berry,
+        Self::Teal,
+        Self::Amber,
+        Self::Ocean,
+        Self::Plum,
+        Self::Forest,
+        Self::Coral,
+    ];
+}
+
+/// Frame shape for a local [`PresetAvatar`].
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum AvatarShape {
+    #[default]
+    Circle,
+    RoundedSquare,
+}
+
+impl AvatarShape {
+    pub const ALL: [Self; 2] = [Self::Circle, Self::RoundedSquare];
+}
+
+/// Local character avatar customization for one Account when no custom photo is uploaded.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub struct PresetAvatar {
+    #[serde(default)]
+    pub character: AvatarCharacter,
+    #[serde(default)]
+    pub color: AvatarColor,
+    #[serde(default)]
+    pub shape: AvatarShape,
+}
+
+impl PresetAvatar {
+    /// Returns `Some(self)` when a character portrait is selected, or `None` for
+    /// [`AvatarCharacter::Initials`] (which resets to default behavior).
+    pub const fn normalized(self) -> Option<Self> {
+        match self.character {
+            AvatarCharacter::Initials => None,
+            _ => Some(self),
+        }
+    }
+}
+
 /// Normalizes a `#rrggbb` hex color string to lowercase `#rrggbb`. Returns `None` for any other
 /// input.
 pub fn normalize_hex_color(value: &str) -> Option<String> {
@@ -271,6 +384,8 @@ pub struct UserPreferences {
     /// Optional local marker shape per Channel, with the keys of [`Self::channel_emojis`]. A
     /// Channel has a shape or an emoji, not both.
     pub channel_markers: BTreeMap<String, ChannelMarker>,
+    /// Optional local preset character avatar per Account, keyed by `AccountId`.
+    pub default_avatars: BTreeMap<String, PresetAvatar>,
     /// Whether the view of a Channel lists each Topic on one line, without its first message.
     pub compact_topics: bool,
     /// The width in points of the Topic name column in the compact Channel view. `None` is the
@@ -300,6 +415,7 @@ impl std::fmt::Debug for UserPreferences {
             .field("compact_topic_name_width", &self.compact_topic_name_width)
             .field("update_mode", &self.update_mode)
             .field("update_frequency", &self.update_frequency)
+            .field("preset_avatar_count", &self.default_avatars.len())
             .field("has_download_dir", &self.download_dir.is_some())
             .finish()
     }
@@ -430,6 +546,33 @@ impl UserPreferences {
         self.channel_markers.retain(|k, _| !k.starts_with(&prefix));
         self.channel_emojis.len() + self.channel_markers.len() != before
     }
+
+    /// Returns the local preset character avatar chosen for `account_id`, if any.
+    pub fn default_avatar(&self, account_id: &AccountId) -> Option<PresetAvatar> {
+        self.default_avatars
+            .get(&account_id.0)
+            .copied()
+            .and_then(PresetAvatar::normalized)
+    }
+
+    /// Sets or clears the local preset character avatar for `account_id`.
+    /// Passing `None` or [`AvatarCharacter::Initials`] clears the preset.
+    pub fn set_default_avatar(&mut self, account_id: &AccountId, preset: Option<PresetAvatar>) {
+        match preset.and_then(PresetAvatar::normalized) {
+            Some(value) => {
+                self.default_avatars.insert(account_id.0.clone(), value);
+            }
+            None => {
+                self.default_avatars.remove(&account_id.0);
+            }
+        }
+    }
+
+    /// Removes any saved local preset avatar belonging to `account_id`.
+    /// Returns `true` if an entry was removed.
+    pub fn remove_account_default_avatar(&mut self, account_id: &AccountId) -> bool {
+        self.default_avatars.remove(&account_id.0).is_some()
+    }
 }
 
 #[cfg(test)]
@@ -505,5 +648,63 @@ mod tests {
             UserPreferences::normalized_sidebar_section_font_size(1),
             Some(11)
         );
+    }
+
+    #[test]
+    fn preset_avatar_defaults_normalization_and_account_cleanup() {
+        let def = PresetAvatar::default();
+        assert_eq!(def.character, AvatarCharacter::Initials);
+        assert_eq!(def.color, AvatarColor::Indigo);
+        assert_eq!(def.shape, AvatarShape::Circle);
+        assert_eq!(def.normalized(), None);
+        assert_eq!(AvatarCharacter::CHARACTERS.len(), 10);
+        assert_eq!(AvatarColor::ALL.len(), 8);
+
+        let robot = PresetAvatar {
+            character: AvatarCharacter::Robot,
+            color: AvatarColor::Teal,
+            shape: AvatarShape::RoundedSquare,
+        };
+        assert_eq!(robot.normalized(), Some(robot));
+
+        let a1 = AccountId("secret-acct-1".to_owned());
+        let a2 = AccountId("secret-acct-2".to_owned());
+        let mut prefs = UserPreferences::default();
+        assert_eq!(prefs.default_avatar(&a1), None);
+
+        prefs.set_default_avatar(&a1, Some(robot));
+        prefs.set_default_avatar(
+            &a2,
+            Some(PresetAvatar {
+                character: AvatarCharacter::Fox,
+                color: AvatarColor::Coral,
+                shape: AvatarShape::Circle,
+            }),
+        );
+        assert_eq!(prefs.default_avatar(&a1), Some(robot));
+
+        // Debug output is privacy-safe: counts entries without exposing Account IDs.
+        let dbg = format!("{prefs:?}");
+        assert!(dbg.contains("preset_avatar_count: 2"), "{dbg}");
+        assert!(!dbg.contains("secret-acct-1"), "{dbg}");
+        assert!(!dbg.contains("secret-acct-2"), "{dbg}");
+
+        // Setting Initials clears the preset.
+        prefs.set_default_avatar(
+            &a1,
+            Some(PresetAvatar {
+                character: AvatarCharacter::Initials,
+                color: AvatarColor::Teal,
+                shape: AvatarShape::RoundedSquare,
+            }),
+        );
+        assert_eq!(prefs.default_avatar(&a1), None);
+        assert!(!prefs.default_avatars.contains_key(&a1.0));
+
+        // Removing an Account cleans up its preset avatar.
+        assert!(!prefs.remove_account_default_avatar(&a1));
+        assert!(prefs.remove_account_default_avatar(&a2));
+        assert_eq!(prefs.default_avatar(&a2), None);
+        assert!(prefs.default_avatars.is_empty());
     }
 }
