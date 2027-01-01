@@ -8,10 +8,12 @@ Changes to Piluz are listed here. The format follows [Keep a Changelog](https://
 
 - Choose whether others see you as online or invisible in an Organization, and set, edit, or clear your status with a text and an emoji. Both are in Settings under Account and in a dialog opened from the new last row of the sidebar, which shows your current status. Changes made in other Zulip clients show up at once.
 - The Settings dialog can be resized by dragging its edges or its bottom-right corner, within the window and down to 480 × 320. Double-click a handle to go back to the default size. The size is kept until Piluz quits.
+- Configurable sidebar section heading font size (`11`–`20` pt, default `13` pt) in Settings → Appearance, saved in `settings.json` as `sidebar_section_font_size`.
 
 ### Changed
 
 - "Change picture" and "Remove picture" now sit beside your picture and name in Settings, and move under them only when the dialog is too narrow.
+- Improved sidebar section heading typography ("Channels", "People") with 13 pt bold text, `text_muted` contrast, and a top hairline separator.
 
 ## [0.18.2] - 2027-01-01
 

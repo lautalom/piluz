@@ -1166,6 +1166,26 @@ fn appearance_settings_adjust_sidebar_section_font_size() {
 }
 
 #[test]
+fn sidebar_section_headings_at_max_size_and_min_width_stay_clean() {
+    let mut state = PiluzViewState::demo_daily_driver();
+    state.shared.prefs.sidebar_width = Some(180);
+    state.shared.prefs.sidebar_section_font_size = Some(20);
+    let rt = sized(state, TALL);
+    assert_audit_clean(&rt, "sidebar 20pt at 180px width");
+    let heading = element(&rt, "channels-header").rect;
+    assert_apart(
+        &rt,
+        "sidebar 20pt at 180px width",
+        heading,
+        &[
+            "channels-label",
+            "toggle-channel-filter",
+            "toggle-all-channels",
+        ],
+    );
+}
+
+#[test]
 fn appearance_settings_switch_theme_and_background() {
     let mut rt = sized(PiluzViewState::demo_settings(), TILED);
     click(&mut rt, "settings-tab-appearance");

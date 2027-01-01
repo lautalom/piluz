@@ -310,3 +310,26 @@ mod tests {
         assert!(!dbg.contains("secret-user"), "{dbg}");
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn sidebar_section_font_size_clamps_and_normalizes() {
+        assert_eq!(UserPreferences::clamp_sidebar_section_font_size(99), 20);
+        assert_eq!(UserPreferences::clamp_sidebar_section_font_size(1), 11);
+        assert_eq!(
+            UserPreferences::normalized_sidebar_section_font_size(13),
+            None
+        );
+        assert_eq!(
+            UserPreferences::normalized_sidebar_section_font_size(99),
+            Some(20)
+        );
+        assert_eq!(
+            UserPreferences::normalized_sidebar_section_font_size(1),
+            Some(11)
+        );
+    }
+}

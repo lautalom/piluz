@@ -368,6 +368,7 @@ pub(crate) fn section_label(
         .pb(6.0)
         .border_sides([1.0, 0.0, 0.0, 0.0], p.hairline)
         .truncate()
+        .help_when_truncated(label)
 }
 
 /// Grey bars standing in for rows that load once an Organization is connected.
