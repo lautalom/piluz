@@ -5,13 +5,14 @@
 //! [`PiluzViewState::pending_settings`] for it.
 
 use rune::{
-    Align, Color, Direction, El, FileDialogOptions, Icon, Key, KeyEvent, ScrollSpec, Side, Tx, col,
-    el, icon, row, text,
+    Align, Color, Direction, El, FileDialogOptions, Icon, Key, KeyEvent, ScrollSpec, Side,
+    SurfaceFit, Tx, col, el, icon, row, text,
 };
 use zmodel::{
     BackgroundError, BackgroundStrength, BackgroundStyle, ThemeMode, ThemePreset, UiAction,
 };
 
+use crate::background::preview_pattern;
 use crate::composer::{EmojiPickerTarget, action_button, send_chord, small_button};
 use crate::i18n::{Tr, t};
 use crate::icons::{CHECK, CHEVRON_DOWN};
@@ -24,7 +25,7 @@ use crate::state::{
     FONT_SIZE_DEFAULT, FONT_SIZE_MAX, FONT_SIZE_MIN, FONT_SIZE_STEP, HasViewState, PiluzViewState,
     UpdateCheck, UpdateFrequency, UpdateMode, UrlSchemeAction, UserPreferences,
 };
-use crate::theme::{BODY, Palette, SECTION, SMALL};
+use crate::theme::{self, BODY, Palette, SECTION, SMALL};
 use crate::view::{
     dialog_header, modal_backdrop, modal_card, push_action, update_button, update_cancel_button,
     update_error_message, update_notes_button,
@@ -1116,6 +1117,195 @@ fn theme_mode_section<S: HasViewState>(p: &Palette, v: &PiluzViewState) -> El {
     ))
 }
 
+fn theme_preview_card<S: HasViewState>(
+    p: &Palette,
+    preset: ThemePreset,
+    name: &'static str,
+    on: bool,
+) -> El {
+    let tp = theme::palette(preset, p.is_dark);
+    let mesh = preview_pattern(BackgroundStyle::Mesh, preset, &tp);
+    let mini_sidebar = col()
+        .key("mini-sidebar")
+        .w(29.0)
+        .h_full()
+        .padding(3.0)
+        .gap(2.5)
+        .radius(3.0)
+        .fill(tp.sidebar.alpha(0.78))
+        .child(
+            row()
+                .key("mini-active")
+                .w_full()
+                .h(4.5)
+                .radius(2.25)
+                .fill(tp.accent),
+        )
+        .child(
+            el().key("mini-ch-1")
+                .w(18.0)
+                .h(3.0)
+                .radius(1.5)
+                .fill(tp.text_muted.alpha(0.7)),
+        )
+        .child(
+            row()
+                .key("mini-person")
+                .gap(2.5)
+                .center_y()
+                .child(el().key("dot").size(3.5, 3.5).radius(1.75).fill(tp.online))
+                .child(
+                    el().key("bar")
+                        .w(12.0)
+                        .h(2.5)
+                        .radius(1.25)
+                        .fill(tp.text_faint.alpha(0.65)),
+                ),
+        );
+    let mini_content = col()
+        .key("mini-content")
+        .grow(1.0)
+        .h_full()
+        .padding(3.0)
+        .gap(2.5)
+        .radius(3.0)
+        .fill(tp.content.alpha(0.72))
+        .child(
+            row()
+                .key("mini-msg-1")
+                .w_full()
+                .gap(3.0)
+                .center_y()
+                .child(
+                    el().key("av")
+                        .size(7.0, 7.0)
+                        .radius(3.5)
+                        .shrink_by(0.0)
+                        .fill(tp.avatar_bg[0]),
+                )
+                .child(
+                    col()
+                        .key("lines")
+                        .grow(1.0)
+                        .gap(1.5)
+                        .child(
+                            el().key("l1")
+                                .w_full()
+                                .h(3.0)
+                                .radius(1.5)
+                                .fill(tp.text.alpha(0.85)),
+                        )
+                        .child(
+                            el().key("l2")
+                                .w(28.0)
+                                .h(2.5)
+                                .radius(1.25)
+                                .fill(tp.text_muted.alpha(0.65)),
+                        ),
+                ),
+        )
+        .child(
+            row()
+                .key("mini-bottom")
+                .w_full()
+                .gap(3.0)
+                .center_y()
+                .justify_between()
+                .child(
+                    row()
+                        .key("mini-mention")
+                        .h(6.5)
+                        .px(3.0)
+                        .radius(3.0)
+                        .center_y()
+                        .fill(tp.mention_bg)
+                        .child(
+                            el().key("mbar")
+                                .w(18.0)
+                                .h(2.5)
+                                .radius(1.25)
+                                .fill(tp.mention_text),
+                        ),
+                )
+                .child(el().key("send").size(10.0, 5.0).radius(2.5).fill(tp.accent)),
+        );
+    let stage = row()
+        .key("stage")
+        .w_full()
+        .h(28.0)
+        .padding(2.0)
+        .gap(2.0)
+        .radius(5.0)
+        .fill(tp.window)
+        .pixels_fit(&mesh, SurfaceFit::Fill)
+        .border(1.0, tp.hairline)
+        .a11y_hidden()
+        .child(mini_sidebar)
+        .child(mini_content);
+    let triad = row()
+        .key("triad")
+        .gap(2.5)
+        .center_y()
+        .shrink_by(0.0)
+        .a11y_hidden()
+        .child(
+            el().key("c0")
+                .size(6.0, 6.0)
+                .radius(3.0)
+                .fill(tp.atmosphere[0]),
+        )
+        .child(
+            el().key("c1")
+                .size(6.0, 6.0)
+                .radius(3.0)
+                .fill(tp.atmosphere[1]),
+        )
+        .child(
+            el().key("c2")
+                .size(6.0, 6.0)
+                .radius(3.0)
+                .fill(tp.atmosphere[2]),
+        );
+    let footer = row()
+        .key("footer")
+        .w_full()
+        .px(2.0)
+        .gap(6.0)
+        .center_y()
+        .justify_between()
+        .a11y_hidden()
+        .child(
+            text(name)
+                .key("name")
+                .font(SMALL)
+                .color(p.text)
+                .dir(Direction::Auto)
+                .min_w(0.0)
+                .grow(1.0)
+                .truncate(),
+        )
+        .child(triad);
+    col()
+        .key(theme_preset_key(preset))
+        .role("radio")
+        .label(name)
+        .checked(on)
+        .w(118.0)
+        .max_w_full()
+        .padding(3.5)
+        .gap(3.0)
+        .radius(8.0)
+        .fill(if on { p.accent.alpha(0.18) } else { p.raised })
+        .hover(p.hairline)
+        .border(
+            if on { 2.0 } else { 1.0 },
+            if on { p.accent } else { p.hairline },
+        )
+        .on_press(move |s: &mut S| s.view_state_mut().choose_theme_preset(preset))
+        .child(stage)
+        .child(footer)
+}
+
 fn theme_preset_section<S: HasViewState>(p: &Palette, v: &PiluzViewState) -> El {
     let tr = v.tr();
     let label = t!(tr, "settings.theme_preset");
@@ -1124,55 +1314,44 @@ fn theme_preset_section<S: HasViewState>(p: &Palette, v: &PiluzViewState) -> El 
         ThemePreset::ALL.map(|preset| {
             let on = current == preset;
             let name = theme_preset_name(tr, preset);
-            let (bg, surface, accent) = Palette::swatch(preset, p.is_dark);
-            let swatch = row()
-                .key("swatch")
-                .gap(2.0)
-                .center_y()
-                .a11y_hidden()
-                .child(
-                    el().key("bg")
-                        .size(8.0, 8.0)
-                        .radius(4.0)
-                        .fill(bg)
-                        .border(1.0, p.hairline),
-                )
-                .child(
-                    el().key("surface")
-                        .size(8.0, 8.0)
-                        .radius(4.0)
-                        .fill(surface)
-                        .border(1.0, p.hairline),
-                )
-                .child(el().key("accent").size(8.0, 8.0).radius(4.0).fill(accent));
-            row()
-                .key(theme_preset_key(preset))
-                .role("radio")
-                .label(name)
-                .checked(on)
-                .h(28.0)
-                .max_w_full()
-                .px(10.0)
-                .gap(6.0)
-                .radius(14.0)
-                .center_y()
-                .fill(if on { p.accent.alpha(0.2) } else { p.raised })
-                .hover(p.hairline)
-                .on_press(move |s: &mut S| s.view_state_mut().choose_theme_preset(preset))
-                .child(swatch)
-                .child(
-                    text(name)
-                        .key("name")
-                        .font(SMALL)
-                        .color(p.text)
-                        .dir(Direction::Auto)
-                        .min_w(0.0)
-                        .max_w_full()
-                        .truncate()
-                        .a11y_hidden(),
-                )
+            theme_preview_card::<S>(p, preset, name, on)
         }),
     ))
+}
+
+fn background_choice_thumb(
+    p: &Palette,
+    preset: ThemePreset,
+    style: BackgroundStyle,
+    custom: Option<&rune::Pixels>,
+) -> El {
+    let base = el()
+        .key("thumb")
+        .size(20.0, 14.0)
+        .radius(4.0)
+        .shrink_by(0.0)
+        .fill(p.window)
+        .border(1.0, p.hairline)
+        .a11y_hidden();
+    match style {
+        BackgroundStyle::None => base,
+        BackgroundStyle::Custom => match custom {
+            Some(pixels) => base.pixels_fit(pixels, SurfaceFit::Fill),
+            None => base,
+        },
+        BackgroundStyle::Dots => {
+            let tile = preview_pattern(style, preset, p);
+            base.pixels_tile(&tile, [10.0, 10.0])
+        }
+        BackgroundStyle::Grid => {
+            let tile = preview_pattern(style, preset, p);
+            base.pixels_tile(&tile, [10.0, 10.0])
+        }
+        BackgroundStyle::Mesh => {
+            let mesh = preview_pattern(style, preset, p);
+            base.pixels_fit(&mesh, SurfaceFit::Fill)
+        }
+    }
 }
 
 fn background_error_message(tr: Tr, error: BackgroundError) -> &'static str {
@@ -1189,20 +1368,42 @@ fn background_section<S: HasViewState>(p: &Palette, v: &PiluzViewState) -> El {
     let tr = v.tr();
     let label = t!(tr, "settings.background");
     let current = v.shared.prefs.background;
-    let has_custom = v.shared.custom_background.is_some();
+    let preset = v.shared.prefs.theme_preset;
+    let custom = v.shared.custom_background.as_ref();
+    let has_custom = custom.is_some();
     let style_choices = choices("backgrounds", label).children(
         BackgroundStyle::ALL
             .into_iter()
             .filter(|style| *style != BackgroundStyle::Custom || has_custom)
             .map(|style| {
                 let on = current == style;
-                choice(
-                    p,
-                    background_key(style).to_owned(),
-                    background_name(tr, style),
-                    on,
-                )
-                .on_press(move |s: &mut S| s.view_state_mut().choose_background(style))
+                let name = background_name(tr, style);
+                row()
+                    .key(background_key(style))
+                    .role("radio")
+                    .label(name)
+                    .checked(on)
+                    .h(28.0)
+                    .max_w_full()
+                    .px(9.0)
+                    .gap(6.0)
+                    .radius(14.0)
+                    .center_y()
+                    .fill(if on { p.accent.alpha(0.2) } else { p.raised })
+                    .hover(p.hairline)
+                    .on_press(move |s: &mut S| s.view_state_mut().choose_background(style))
+                    .child(background_choice_thumb(p, preset, style, custom))
+                    .child(
+                        text(name)
+                            .key("name")
+                            .font(SMALL)
+                            .color(p.text)
+                            .dir(Direction::Auto)
+                            .min_w(0.0)
+                            .max_w_full()
+                            .truncate()
+                            .a11y_hidden(),
+                    )
             }),
     );
     let choose_label = t!(tr, "settings.background_choose");

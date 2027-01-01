@@ -12,6 +12,13 @@ Changes to Piluz are listed here. The format follows [Keep a Changelog](https://
 ### Changed
 
 - Resize handles on the sidebar, Inbox Direct Message list, Suggested Direct Messages divider, and compact Topic column show a one-way arrow cursor when at their limit and a two-way arrow cursor between limits.
+- Built-in color themes (Paper, Grove, Ocean, Ember, and Iris) now have stronger surface, accent, syntax, and avatar separation from Default and from one another in both light and dark modes, plus theme-colored unread badges, a left active-row indicator, a framed composer border, and a 2-point top atmosphere gradient rim while preserving WCAG 2.2 AA contrast.
+- Procedural window backgrounds (Dots, Grid, and Mesh) now render distinct theme-specific artwork for each preset, including risograph sun washes, canopy aurora ribbons, underwater caustics, eclipse plumes, and astral spirals.
+- Settings → Appearance now previews each theme as a miniature window card over its own Mesh backdrop, and shows live thumbnails next to each background style.
+
+### Fixed
+
+- Display math blocks now use the active theme's code surface, border, and text colors instead of a hardcoded neutral palette.
 
 ## [0.16.0] - 2026-12-31
 

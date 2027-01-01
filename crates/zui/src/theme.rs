@@ -54,6 +54,20 @@ pub(crate) struct Palette {
     pub avatar_bg: [Color; 6],
     /// Text color drawn over [`Self::avatar_bg`].
     pub avatar_text: Color,
+    /// Fill for the active row in the sidebar.
+    pub active_row: Color,
+    /// Optional 3-point luminous left bar drawn on the active sidebar row.
+    pub active_edge: Option<Color>,
+    /// Fill and ink for unread count badges in the sidebar and Inbox.
+    pub badge_bg: Color,
+    pub badge_text: Color,
+    /// Subtle resting border on the composer input.
+    pub composer_border: Color,
+    /// Whether the window renders a 2-point atmosphere gradient rim along its top edge.
+    pub has_prism_rim: bool,
+    /// Three ambient colors `(primary, secondary, highlight)` that drive procedural window
+    /// backgrounds, the top prism rim, and theme picker previews.
+    pub atmosphere: [Color; 3],
 }
 
 impl Palette {
@@ -63,6 +77,19 @@ impl Palette {
             el.backdrop_blur(self.pane_blur)
         } else {
             el
+        }
+    }
+
+    /// Styles a sidebar navigation row's active or inactive background and optional accent edge.
+    pub(crate) fn apply_active_row(&self, el: El, active: bool) -> El {
+        let el = el.fill(if active {
+            self.active_row
+        } else {
+            self.row_sidebar
+        });
+        match (active, self.active_edge) {
+            (true, Some(edge)) => el.border_sides([0.0, 0.0, 0.0, 3.0], edge),
+            _ => el,
         }
     }
 
@@ -91,9 +118,12 @@ impl Palette {
                 (0.88, 0.85, 6.0, 0.38)
             }
             (BackgroundStyle::Custom, BackgroundStrength::Vivid, false) => (0.80, 0.76, 4.0, 0.45),
-            (_, BackgroundStrength::Subtle, _) => (0.90, 0.86, 0.0, 0.0),
-            (_, BackgroundStrength::Balanced, _) => (0.82, 0.76, 0.0, 0.0),
-            (_, BackgroundStrength::Vivid, _) => (0.72, 0.64, 0.0, 0.0),
+            (_, BackgroundStrength::Subtle, true) => (0.91, 0.88, 0.0, 0.14),
+            (_, BackgroundStrength::Balanced, true) => (0.84, 0.80, 0.0, 0.30),
+            (_, BackgroundStrength::Vivid, true) => (0.74, 0.68, 0.0, 0.42),
+            (_, BackgroundStrength::Subtle, false) => (0.86, 0.80, 0.0, 0.08),
+            (_, BackgroundStrength::Balanced, false) => (0.70, 0.62, 0.0, 0.18),
+            (_, BackgroundStrength::Vivid, false) => (0.56, 0.46, 0.0, 0.28),
         };
         self.pane_sidebar = self.sidebar.alpha(sidebar_alpha);
         self.pane_content = self.content.alpha(content_alpha);
@@ -114,12 +144,6 @@ impl Palette {
             self.online = mix_color(self.online, pole, boost * 0.50);
         }
         self
-    }
-
-    /// Swatch preview colors `(sidebar, content, accent)` for the theme picker.
-    pub(crate) fn swatch(preset: ThemePreset, is_dark: bool) -> (Color, Color, Color) {
-        let p = palette(preset, is_dark);
-        (p.sidebar, p.content, p.accent)
     }
 }
 
@@ -225,6 +249,13 @@ fn default_dark() -> Palette {
         syntax_builtin: Color::srgb(0x89ddff),
         avatar_bg: [0x3b4a8c, 0x7a3b5e, 0x2f6650, 0x7a4a2a, 0x2b5f78, 0x5b4590].map(Color::srgb),
         avatar_text: text,
+        active_row: Color::srgb(0x22262e),
+        active_edge: None,
+        badge_bg: Color::srgb(0x22262e),
+        badge_text: Color::srgb(0xa8aeb9),
+        composer_border: Color::TRANSPARENT,
+        has_prism_rim: false,
+        atmosphere: [0x6c8cff, 0x2b3460, 0x4cc38a].map(Color::srgb),
     }
 }
 
@@ -268,17 +299,27 @@ fn default_light() -> Palette {
         syntax_builtin: Color::srgb(0x0b6378),
         avatar_bg: [0x33478c, 0x7d325c, 0x24664b, 0x7d4621, 0x1f5c78, 0x563d8c].map(Color::srgb),
         avatar_text: Color::srgb(0xffffff),
+        active_row: Color::srgb(0xe8ecf2),
+        active_edge: None,
+        badge_bg: Color::srgb(0xe8ecf2),
+        badge_text: Color::srgb(0x414957),
+        composer_border: Color::TRANSPARENT,
+        has_prism_rim: false,
+        atmosphere: [0x4f75f0, 0xc7d6ff, 0x34b887].map(Color::srgb),
     }
 }
 
 fn paper_dark() -> Palette {
-    let sidebar = Color::srgb(0x1b1815);
-    let content = Color::srgb(0x211e1a);
-    let text = Color::srgb(0xede7de);
-    let accent = Color::srgb(0xdba05c);
+    let sidebar = Color::srgb(0x262014);
+    let content = Color::srgb(0x30291a);
+    let text = Color::srgb(0xfcf4e3);
+    let accent = Color::srgb(0xf5cf47);
+    let hairline = Color::srgb(0x574a30);
+    let mention_bg = Color::srgb(0x5e4a14);
+    let mention_text = Color::srgb(0xfff0bd);
     Palette {
         is_dark: true,
-        window: Color::srgb(0x151210),
+        window: Color::srgb(0x1a150c),
         sidebar,
         content,
         pane_sidebar: sidebar,
@@ -286,42 +327,52 @@ fn paper_dark() -> Palette {
         row_sidebar: sidebar,
         row_content: content,
         pane_blur: 0.0,
-        raised: Color::srgb(0x2b2621),
-        hairline: Color::srgb(0x363029),
+        raised: Color::srgb(0x423824),
+        hairline,
         text,
-        text_muted: Color::srgb(0xb8afa3),
-        text_faint: Color::srgb(0xa3998c),
+        text_muted: Color::srgb(0xe3d5b8),
+        text_faint: Color::srgb(0xd4c3a1),
         accent,
-        accent_text: Color::srgb(0x14100b),
-        selection: accent.alpha(0.28),
-        backdrop: Color::BLACK.alpha(0.4),
-        skeleton: Color::srgb(0x2e2923),
-        online: Color::srgb(0x5dc98d),
-        offline: Color::srgb(0x8c8378),
-        warning: Color::srgb(0xe8b254),
-        danger: Color::srgb(0xf0786c),
-        code_bg: Color::srgb(0x181512),
-        mention_bg: Color::srgb(0x473624),
-        mention_text: Color::srgb(0xf7dbb8),
-        syntax_keyword: Color::srgb(0xd49be8),
-        syntax_string: Color::srgb(0xbce08b),
-        syntax_comment: Color::srgb(0xa19788),
-        syntax_number: Color::srgb(0xf29674),
-        syntax_function: Color::srgb(0x8ab4f8),
-        syntax_type: Color::srgb(0xf5c969),
-        syntax_builtin: Color::srgb(0x7dd4d8),
-        avatar_bg: [0x544482, 0x7d3d56, 0x33664c, 0x7d4c26, 0x2c5c73, 0x6b4738].map(Color::srgb),
+        accent_text: Color::srgb(0x171205),
+        selection: accent.alpha(0.32),
+        backdrop: Color::BLACK.alpha(0.45),
+        skeleton: Color::srgb(0x473d27),
+        online: Color::srgb(0x7ee694),
+        offline: Color::srgb(0xb8a88a),
+        warning: Color::srgb(0xffd263),
+        danger: Color::srgb(0xff9485),
+        code_bg: Color::srgb(0x1f1a0f),
+        mention_bg,
+        mention_text,
+        syntax_keyword: Color::srgb(0xf2a3e3),
+        syntax_string: Color::srgb(0xcfed87),
+        syntax_comment: Color::srgb(0xc2b293),
+        syntax_number: Color::srgb(0xffac6b),
+        syntax_function: Color::srgb(0x94c8ff),
+        syntax_type: Color::srgb(0xffe075),
+        syntax_builtin: Color::srgb(0x82e8da),
+        avatar_bg: [0x7d4c1c, 0x7a343b, 0x3b633c, 0x4b427d, 0x265c6b, 0x6e3f24].map(Color::srgb),
         avatar_text: text,
+        active_row: Color::srgb(0x4d3d1c),
+        active_edge: Some(accent),
+        badge_bg: mention_bg,
+        badge_text: mention_text,
+        composer_border: hairline,
+        has_prism_rim: true,
+        atmosphere: [0xf7c948, 0xe05d2b, 0x5271ff].map(Color::srgb),
     }
 }
 
 fn paper_light() -> Palette {
-    let sidebar = Color::srgb(0xf4efe6);
-    let content = Color::srgb(0xfbf8f2);
-    let accent = Color::srgb(0x964b13);
+    let sidebar = Color::srgb(0xe6d7ab);
+    let content = Color::srgb(0xfcf6e3);
+    let accent = Color::srgb(0x734500);
+    let hairline = Color::srgb(0xd1be8e);
+    let mention_bg = Color::srgb(0xf5da9e);
+    let mention_text = Color::srgb(0x523000);
     Palette {
         is_dark: false,
-        window: Color::srgb(0xe9e2d6),
+        window: Color::srgb(0xd9c796),
         sidebar,
         content,
         pane_sidebar: sidebar,
@@ -329,43 +380,53 @@ fn paper_light() -> Palette {
         row_sidebar: sidebar,
         row_content: content,
         pane_blur: 0.0,
-        raised: Color::srgb(0xebe4d8),
-        hairline: Color::srgb(0xd8cfc0),
-        text: Color::srgb(0x1f1b16),
-        text_muted: Color::srgb(0x4a4339),
-        text_faint: Color::srgb(0x574f44),
+        raised: Color::srgb(0xede1bd),
+        hairline,
+        text: Color::srgb(0x211708),
+        text_muted: Color::srgb(0x45341b),
+        text_faint: Color::srgb(0x523e22),
         accent,
         accent_text: Color::srgb(0xffffff),
-        selection: accent.alpha(0.20),
-        backdrop: Color::BLACK.alpha(0.30),
-        skeleton: Color::srgb(0xe0d8ca),
-        online: Color::srgb(0x17663e),
-        offline: Color::srgb(0x696054),
-        warning: Color::srgb(0x7d4b00),
-        danger: Color::srgb(0xb5261e),
-        code_bg: Color::srgb(0xf2ece1),
-        mention_bg: Color::srgb(0xf5dec6),
-        mention_text: Color::srgb(0x6e3208),
-        syntax_keyword: Color::srgb(0x78289e),
-        syntax_string: Color::srgb(0x216634),
-        syntax_comment: Color::srgb(0x5c5449),
-        syntax_number: Color::srgb(0xa33a0f),
-        syntax_function: Color::srgb(0x1d4ea8),
-        syntax_type: Color::srgb(0x7c4a00),
-        syntax_builtin: Color::srgb(0x0d6173),
-        avatar_bg: [0x473d82, 0x7d3252, 0x266346, 0x7d461d, 0x215973, 0x693f2b].map(Color::srgb),
+        selection: accent.alpha(0.24),
+        backdrop: Color::BLACK.alpha(0.32),
+        skeleton: Color::srgb(0xd9c798),
+        online: Color::srgb(0x0c4f2a),
+        offline: Color::srgb(0x5c4a2e),
+        warning: Color::srgb(0x693b00),
+        danger: Color::srgb(0x8f120a),
+        code_bg: Color::srgb(0xf2e7c9),
+        mention_bg,
+        mention_text,
+        syntax_keyword: Color::srgb(0x6e1f7d),
+        syntax_string: Color::srgb(0x1b5724),
+        syntax_comment: Color::srgb(0x57462d),
+        syntax_number: Color::srgb(0x942c08),
+        syntax_function: Color::srgb(0x174194),
+        syntax_type: Color::srgb(0x6e3d00),
+        syntax_builtin: Color::srgb(0x0a5461),
+        avatar_bg: [0x824414, 0x7d2934, 0x2a5c32, 0x453b82, 0x1d5469, 0x6e371b].map(Color::srgb),
         avatar_text: Color::srgb(0xffffff),
+        active_row: Color::srgb(0xf7e7be),
+        active_edge: Some(accent),
+        badge_bg: mention_bg,
+        badge_text: mention_text,
+        composer_border: hairline,
+        has_prism_rim: true,
+        atmosphere: [0xe69f22, 0xd44b1e, 0x2952a3].map(Color::srgb),
     }
 }
 
 fn grove_dark() -> Palette {
-    let sidebar = Color::srgb(0x131c18);
-    let content = Color::srgb(0x18231e);
-    let text = Color::srgb(0xe4efe9);
-    let accent = Color::srgb(0x52c78d);
+    let sidebar = Color::srgb(0x081e16);
+    let content = Color::srgb(0x0d2b20);
+    let text = Color::srgb(0xe6faf0);
+    let accent = Color::srgb(0x57f5a6);
+    let hairline = Color::srgb(0x215743);
+    let mention_bg = Color::srgb(0x12543a);
+    let mention_text = Color::srgb(0xc7ffe3);
     Palette {
         is_dark: true,
-        window: Color::srgb(0x0e1512),
+        window: Color::srgb(0x04120d),
         sidebar,
         content,
         pane_sidebar: sidebar,
@@ -373,42 +434,52 @@ fn grove_dark() -> Palette {
         row_sidebar: sidebar,
         row_content: content,
         pane_blur: 0.0,
-        raised: Color::srgb(0x212f29),
-        hairline: Color::srgb(0x2b3b34),
+        raised: Color::srgb(0x164030),
+        hairline,
         text,
-        text_muted: Color::srgb(0xa4bab0),
-        text_faint: Color::srgb(0x90a89d),
+        text_muted: Color::srgb(0xa8dbbe),
+        text_faint: Color::srgb(0x96cbb0),
         accent,
-        accent_text: Color::srgb(0x09140e),
-        selection: accent.alpha(0.26),
-        backdrop: Color::BLACK.alpha(0.4),
-        skeleton: Color::srgb(0x24332c),
-        online: Color::srgb(0x57d195),
-        offline: Color::srgb(0x7b9187),
-        warning: Color::srgb(0xe3b154),
-        danger: Color::srgb(0xf07870),
-        code_bg: Color::srgb(0x111915),
-        mention_bg: Color::srgb(0x1f4232),
-        mention_text: Color::srgb(0xbaf2d4),
-        syntax_keyword: Color::srgb(0xcfa0ee),
-        syntax_string: Color::srgb(0xbce892),
-        syntax_comment: Color::srgb(0x8aa397),
-        syntax_number: Color::srgb(0xf59573),
-        syntax_function: Color::srgb(0x7db3ff),
-        syntax_type: Color::srgb(0xf7cc6d),
-        syntax_builtin: Color::srgb(0x7ae0d9),
-        avatar_bg: [0x2c5e4d, 0x3b4d87, 0x733b5b, 0x734b28, 0x265e73, 0x56438a].map(Color::srgb),
+        accent_text: Color::srgb(0x04140c),
+        selection: accent.alpha(0.30),
+        backdrop: Color::BLACK.alpha(0.45),
+        skeleton: Color::srgb(0x1b4736),
+        online: Color::srgb(0x63ffa8),
+        offline: Color::srgb(0x7eb09a),
+        warning: Color::srgb(0xfcd05b),
+        danger: Color::srgb(0xff8590),
+        code_bg: Color::srgb(0x061711),
+        mention_bg,
+        mention_text,
+        syntax_keyword: Color::srgb(0xf09ef7),
+        syntax_string: Color::srgb(0xb8fa82),
+        syntax_comment: Color::srgb(0x88bfa6),
+        syntax_number: Color::srgb(0xff9c85),
+        syntax_function: Color::srgb(0x78e8ff),
+        syntax_type: Color::srgb(0xffe066),
+        syntax_builtin: Color::srgb(0x6ef7d2),
+        avatar_bg: [0x1c6345, 0x6b2e66, 0x225c6e, 0x73491c, 0x3b4885, 0x2d6134].map(Color::srgb),
         avatar_text: text,
+        active_row: Color::srgb(0x134a35),
+        active_edge: Some(accent),
+        badge_bg: mention_bg,
+        badge_text: mention_text,
+        composer_border: hairline,
+        has_prism_rim: true,
+        atmosphere: [0x3ef79b, 0xeb6bff, 0xfcd32d].map(Color::srgb),
     }
 }
 
 fn grove_light() -> Palette {
-    let sidebar = Color::srgb(0xeef5f0);
-    let content = Color::srgb(0xf8fbf9);
-    let accent = Color::srgb(0x196b45);
+    let sidebar = Color::srgb(0xc4e4d1);
+    let content = Color::srgb(0xf0fbf4);
+    let accent = Color::srgb(0x0a6337);
+    let hairline = Color::srgb(0xa4cfb6);
+    let mention_bg = Color::srgb(0xb0ebd0);
+    let mention_text = Color::srgb(0x054526);
     Palette {
         is_dark: false,
-        window: Color::srgb(0xe2ece5),
+        window: Color::srgb(0xb0d6c0),
         sidebar,
         content,
         pane_sidebar: sidebar,
@@ -416,43 +487,53 @@ fn grove_light() -> Palette {
         row_sidebar: sidebar,
         row_content: content,
         pane_blur: 0.0,
-        raised: Color::srgb(0xe4eee7),
-        hairline: Color::srgb(0xcddcd2),
-        text: Color::srgb(0x132019),
-        text_muted: Color::srgb(0x3a4e43),
-        text_faint: Color::srgb(0x465c50),
+        raised: Color::srgb(0xd4ecde),
+        hairline,
+        text: Color::srgb(0x082114),
+        text_muted: Color::srgb(0x1f4733),
+        text_faint: Color::srgb(0x2a543e),
         accent,
         accent_text: Color::srgb(0xffffff),
-        selection: accent.alpha(0.20),
-        backdrop: Color::BLACK.alpha(0.30),
-        skeleton: Color::srgb(0xd7e4db),
-        online: Color::srgb(0x14663c),
-        offline: Color::srgb(0x556b5f),
-        warning: Color::srgb(0x7c4b00),
-        danger: Color::srgb(0xb52420),
-        code_bg: Color::srgb(0xecf3ee),
-        mention_bg: Color::srgb(0xcfead9),
-        mention_text: Color::srgb(0x104d2f),
-        syntax_keyword: Color::srgb(0x7728a3),
-        syntax_string: Color::srgb(0x1a6634),
-        syntax_comment: Color::srgb(0x4c6155),
-        syntax_number: Color::srgb(0xa33a0f),
-        syntax_function: Color::srgb(0x1b4eb3),
-        syntax_type: Color::srgb(0x7a4a00),
-        syntax_builtin: Color::srgb(0x0b6175),
-        avatar_bg: [0x216147, 0x33478c, 0x7a325c, 0x784621, 0x1f5b78, 0x543d8a].map(Color::srgb),
+        selection: accent.alpha(0.24),
+        backdrop: Color::BLACK.alpha(0.32),
+        skeleton: Color::srgb(0xb6dbc6),
+        online: Color::srgb(0x09522d),
+        offline: Color::srgb(0x375e4a),
+        warning: Color::srgb(0x693b00),
+        danger: Color::srgb(0xa31922),
+        code_bg: Color::srgb(0xd9efe2),
+        mention_bg,
+        mention_text,
+        syntax_keyword: Color::srgb(0x751b8c),
+        syntax_string: Color::srgb(0x105727),
+        syntax_comment: Color::srgb(0x345745),
+        syntax_number: Color::srgb(0x9c2e0a),
+        syntax_function: Color::srgb(0x124799),
+        syntax_type: Color::srgb(0x6b3d00),
+        syntax_builtin: Color::srgb(0x065466),
+        avatar_bg: [0x145e3e, 0x732668, 0x1a5469, 0x734214, 0x324082, 0x265c2d].map(Color::srgb),
         avatar_text: Color::srgb(0xffffff),
+        active_row: Color::srgb(0xdcf5e6),
+        active_edge: Some(accent),
+        badge_bg: mention_bg,
+        badge_text: mention_text,
+        composer_border: hairline,
+        has_prism_rim: true,
+        atmosphere: [0x10b369, 0xc44ae3, 0xe09f10].map(Color::srgb),
     }
 }
 
 fn ocean_dark() -> Palette {
-    let sidebar = Color::srgb(0x121a24);
-    let content = Color::srgb(0x17212e);
-    let text = Color::srgb(0xe5edf7);
-    let accent = Color::srgb(0x5bb2fa);
+    let sidebar = Color::srgb(0x07172e);
+    let content = Color::srgb(0x0b2242);
+    let text = Color::srgb(0xe8f5ff);
+    let accent = Color::srgb(0x42dcff);
+    let hairline = Color::srgb(0x204b85);
+    let mention_bg = Color::srgb(0x0c4575);
+    let mention_text = Color::srgb(0xc7f4ff);
     Palette {
         is_dark: true,
-        window: Color::srgb(0x0d131b),
+        window: Color::srgb(0x030d1c),
         sidebar,
         content,
         pane_sidebar: sidebar,
@@ -460,42 +541,52 @@ fn ocean_dark() -> Palette {
         row_sidebar: sidebar,
         row_content: content,
         pane_blur: 0.0,
-        raised: Color::srgb(0x202d3d),
-        hairline: Color::srgb(0x2a394d),
+        raised: Color::srgb(0x143663),
+        hairline,
         text,
-        text_muted: Color::srgb(0xa3b5cc),
-        text_faint: Color::srgb(0x8fa4bf),
+        text_muted: Color::srgb(0xaed2f5),
+        text_faint: Color::srgb(0x9cc4eb),
         accent,
-        accent_text: Color::srgb(0x09111a),
-        selection: accent.alpha(0.28),
-        backdrop: Color::BLACK.alpha(0.4),
-        skeleton: Color::srgb(0x233142),
-        online: Color::srgb(0x52cc92),
-        offline: Color::srgb(0x7c8fa6),
-        warning: Color::srgb(0xe5b155),
-        danger: Color::srgb(0xf27872),
-        code_bg: Color::srgb(0x101721),
-        mention_bg: Color::srgb(0x1f3a5c),
-        mention_text: Color::srgb(0xc2e2ff),
-        syntax_keyword: Color::srgb(0xcf9df0),
-        syntax_string: Color::srgb(0xbee894),
-        syntax_comment: Color::srgb(0x89a0bf),
-        syntax_number: Color::srgb(0xf79674),
-        syntax_function: Color::srgb(0x7dbaff),
-        syntax_type: Color::srgb(0xfacb6e),
-        syntax_builtin: Color::srgb(0x7fe3f2),
-        avatar_bg: [0x265980, 0x3b4a8c, 0x783a5c, 0x2a6650, 0x784a2a, 0x56438f].map(Color::srgb),
+        accent_text: Color::srgb(0x03111f),
+        selection: accent.alpha(0.32),
+        backdrop: Color::BLACK.alpha(0.45),
+        skeleton: Color::srgb(0x193f70),
+        online: Color::srgb(0x52f2b5),
+        offline: Color::srgb(0x7fa5cc),
+        warning: Color::srgb(0xffcc66),
+        danger: Color::srgb(0xff8589),
+        code_bg: Color::srgb(0x051224),
+        mention_bg,
+        mention_text,
+        syntax_keyword: Color::srgb(0xc8a3ff),
+        syntax_string: Color::srgb(0x8ff5b5),
+        syntax_comment: Color::srgb(0x8bb4db),
+        syntax_number: Color::srgb(0xff9e82),
+        syntax_function: Color::srgb(0x63d6ff),
+        syntax_type: Color::srgb(0xffd978),
+        syntax_builtin: Color::srgb(0x59f7e8),
+        avatar_bg: [0x145385, 0x453b8c, 0x7a2f59, 0x176359, 0x784422, 0x1f4980].map(Color::srgb),
         avatar_text: text,
+        active_row: Color::srgb(0x0f3c6e),
+        active_edge: Some(accent),
+        badge_bg: mention_bg,
+        badge_text: mention_text,
+        composer_border: hairline,
+        has_prism_rim: true,
+        atmosphere: [0x2ee0ff, 0x3b82f6, 0x26e8c8].map(Color::srgb),
     }
 }
 
 fn ocean_light() -> Palette {
-    let sidebar = Color::srgb(0xeef4fa);
-    let content = Color::srgb(0xf8fbfe);
-    let accent = Color::srgb(0x145ea8);
+    let sidebar = Color::srgb(0xc2e2fa);
+    let content = Color::srgb(0xeef7ff);
+    let accent = Color::srgb(0x045d78);
+    let hairline = Color::srgb(0xa3cbf0);
+    let mention_bg = Color::srgb(0xb0e3f5);
+    let mention_text = Color::srgb(0x033c52);
     Palette {
         is_dark: false,
-        window: Color::srgb(0xe1ebf5),
+        window: Color::srgb(0xb2d5f5),
         sidebar,
         content,
         pane_sidebar: sidebar,
@@ -503,43 +594,53 @@ fn ocean_light() -> Palette {
         row_sidebar: sidebar,
         row_content: content,
         pane_blur: 0.0,
-        raised: Color::srgb(0xe3edf7),
-        hairline: Color::srgb(0xcad9e8),
-        text: Color::srgb(0x121e2b),
-        text_muted: Color::srgb(0x3a4c5e),
-        text_faint: Color::srgb(0x475a6e),
+        raised: Color::srgb(0xd4eafc),
+        hairline,
+        text: Color::srgb(0x061c33),
+        text_muted: Color::srgb(0x1c405e),
+        text_faint: Color::srgb(0x274d6e),
         accent,
         accent_text: Color::srgb(0xffffff),
-        selection: accent.alpha(0.20),
-        backdrop: Color::BLACK.alpha(0.30),
-        skeleton: Color::srgb(0xd6e3f0),
-        online: Color::srgb(0x14663e),
-        offline: Color::srgb(0x55687a),
-        warning: Color::srgb(0x7c4b00),
-        danger: Color::srgb(0xb52420),
-        code_bg: Color::srgb(0xebf2f8),
-        mention_bg: Color::srgb(0xd1e6fa),
-        mention_text: Color::srgb(0x0f4278),
-        syntax_keyword: Color::srgb(0x7728a3),
-        syntax_string: Color::srgb(0x1a6634),
-        syntax_comment: Color::srgb(0x4b5e73),
-        syntax_number: Color::srgb(0xa33a0f),
-        syntax_function: Color::srgb(0x164ea8),
-        syntax_type: Color::srgb(0x7a4a00),
-        syntax_builtin: Color::srgb(0x096078),
-        avatar_bg: [0x1f567d, 0x33478c, 0x7a325c, 0x24634b, 0x784621, 0x543d8a].map(Color::srgb),
+        selection: accent.alpha(0.24),
+        backdrop: Color::BLACK.alpha(0.32),
+        skeleton: Color::srgb(0xb5d6f5),
+        online: Color::srgb(0x095234),
+        offline: Color::srgb(0x355775),
+        warning: Color::srgb(0x693b00),
+        danger: Color::srgb(0x9c1616),
+        code_bg: Color::srgb(0xdbedfc),
+        mention_bg,
+        mention_text,
+        syntax_keyword: Color::srgb(0x661ca3),
+        syntax_string: Color::srgb(0x0f5732),
+        syntax_comment: Color::srgb(0x33506e),
+        syntax_number: Color::srgb(0x9c2e0a),
+        syntax_function: Color::srgb(0x0a4594),
+        syntax_type: Color::srgb(0x6b3d00),
+        syntax_builtin: Color::srgb(0x045269),
+        avatar_bg: [0x114f82, 0x40358a, 0x782954, 0x135c52, 0x753f1b, 0x18427a].map(Color::srgb),
         avatar_text: Color::srgb(0xffffff),
+        active_row: Color::srgb(0xd9f0ff),
+        active_edge: Some(accent),
+        badge_bg: mention_bg,
+        badge_text: mention_text,
+        composer_border: hairline,
+        has_prism_rim: true,
+        atmosphere: [0x06b6d4, 0x2563eb, 0x0ea896].map(Color::srgb),
     }
 }
 
 fn ember_dark() -> Palette {
-    let sidebar = Color::srgb(0x1d1614);
-    let content = Color::srgb(0x241c19);
-    let text = Color::srgb(0xf2e8e4);
-    let accent = Color::srgb(0xf28b5e);
+    let sidebar = Color::srgb(0x240710);
+    let content = Color::srgb(0x330c18);
+    let text = Color::srgb(0xfff0f3);
+    let accent = Color::srgb(0xff6e7f);
+    let hairline = Color::srgb(0x631c32);
+    let mention_bg = Color::srgb(0x6e1a36);
+    let mention_text = Color::srgb(0xffd6e2);
     Palette {
         is_dark: true,
-        window: Color::srgb(0x16100f),
+        window: Color::srgb(0x17040a),
         sidebar,
         content,
         pane_sidebar: sidebar,
@@ -547,42 +648,52 @@ fn ember_dark() -> Palette {
         row_sidebar: sidebar,
         row_content: content,
         pane_blur: 0.0,
-        raised: Color::srgb(0x2f2521),
-        hairline: Color::srgb(0x3b2f2a),
+        raised: Color::srgb(0x4a1425),
+        hairline,
         text,
-        text_muted: Color::srgb(0xc2ada4),
-        text_faint: Color::srgb(0xad978e),
+        text_muted: Color::srgb(0xebbfd0),
+        text_faint: Color::srgb(0xdfa8bd),
         accent,
-        accent_text: Color::srgb(0x170d09),
-        selection: accent.alpha(0.28),
-        backdrop: Color::BLACK.alpha(0.4),
-        skeleton: Color::srgb(0x332824),
-        online: Color::srgb(0x5ec98f),
-        offline: Color::srgb(0x947f77),
-        warning: Color::srgb(0xebb557),
-        danger: Color::srgb(0xf57c76),
-        code_bg: Color::srgb(0x1a1311),
-        mention_bg: Color::srgb(0x4f2e22),
-        mention_text: Color::srgb(0xffd7c7),
-        syntax_keyword: Color::srgb(0xd99eeb),
-        syntax_string: Color::srgb(0xc2e38f),
-        syntax_comment: Color::srgb(0xa89288),
-        syntax_number: Color::srgb(0xf79974),
-        syntax_function: Color::srgb(0x8cb8ff),
-        syntax_type: Color::srgb(0xf7cc6d),
-        syntax_builtin: Color::srgb(0x82dce0),
-        avatar_bg: [0x7a4228, 0x7a3856, 0x3b4a87, 0x2f634c, 0x2b5c75, 0x5c428a].map(Color::srgb),
+        accent_text: Color::srgb(0x1a0408),
+        selection: accent.alpha(0.34),
+        backdrop: Color::BLACK.alpha(0.45),
+        skeleton: Color::srgb(0x52182a),
+        online: Color::srgb(0x6ef2aa),
+        offline: Color::srgb(0xc48fa3),
+        warning: Color::srgb(0xffcf5c),
+        danger: Color::srgb(0xff99a8),
+        code_bg: Color::srgb(0x1c050c),
+        mention_bg,
+        mention_text,
+        syntax_keyword: Color::srgb(0xff99e6),
+        syntax_string: Color::srgb(0xd1f58c),
+        syntax_comment: Color::srgb(0xd19db0),
+        syntax_number: Color::srgb(0xffb36b),
+        syntax_function: Color::srgb(0x8cd1ff),
+        syntax_type: Color::srgb(0xffe070),
+        syntax_builtin: Color::srgb(0x7af0e6),
+        avatar_bg: [0x852639, 0x7a244f, 0x453b87, 0x1f6148, 0x784417, 0x5c2b7a].map(Color::srgb),
         avatar_text: text,
+        active_row: Color::srgb(0x57152b),
+        active_edge: Some(accent),
+        badge_bg: mention_bg,
+        badge_text: mention_text,
+        composer_border: hairline,
+        has_prism_rim: true,
+        atmosphere: [0xff6b7a, 0xff8c38, 0xb05cff].map(Color::srgb),
     }
 }
 
 fn ember_light() -> Palette {
-    let sidebar = Color::srgb(0xf7f0eb);
-    let content = Color::srgb(0xfdf9f6);
-    let accent = Color::srgb(0xad3e18);
+    let sidebar = Color::srgb(0xfac7c2);
+    let content = Color::srgb(0xfff1f0);
+    let accent = Color::srgb(0x9e122e);
+    let hairline = Color::srgb(0xe0aba4);
+    let mention_bg = Color::srgb(0xf7bcc4);
+    let mention_text = Color::srgb(0x630d20);
     Palette {
         is_dark: false,
-        window: Color::srgb(0xeee3dc),
+        window: Color::srgb(0xf2b9b3),
         sidebar,
         content,
         pane_sidebar: sidebar,
@@ -590,43 +701,53 @@ fn ember_light() -> Palette {
         row_sidebar: sidebar,
         row_content: content,
         pane_blur: 0.0,
-        raised: Color::srgb(0xefe4dc),
-        hairline: Color::srgb(0xddcdc3),
-        text: Color::srgb(0x231713),
-        text_muted: Color::srgb(0x523f38),
-        text_faint: Color::srgb(0x5e4a42),
+        raised: Color::srgb(0xf5d4d0),
+        hairline,
+        text: Color::srgb(0x2b0a10),
+        text_muted: Color::srgb(0x522129),
+        text_faint: Color::srgb(0x5e2a33),
         accent,
         accent_text: Color::srgb(0xffffff),
-        selection: accent.alpha(0.20),
-        backdrop: Color::BLACK.alpha(0.30),
-        skeleton: Color::srgb(0xe5d7ce),
-        online: Color::srgb(0x16663d),
-        offline: Color::srgb(0x705a52),
-        warning: Color::srgb(0x7c4900),
-        danger: Color::srgb(0xb3221c),
-        code_bg: Color::srgb(0xf5ece6),
-        mention_bg: Color::srgb(0xf7d9cc),
-        mention_text: Color::srgb(0x78250a),
-        syntax_keyword: Color::srgb(0x78269e),
-        syntax_string: Color::srgb(0x1f6633),
-        syntax_comment: Color::srgb(0x634f47),
-        syntax_number: Color::srgb(0xa3360d),
-        syntax_function: Color::srgb(0x1d4ea8),
-        syntax_type: Color::srgb(0x7a4800),
-        syntax_builtin: Color::srgb(0x0c6173),
-        avatar_bg: [0x7d3c20, 0x7a3254, 0x33478c, 0x24634b, 0x1f5978, 0x563d8a].map(Color::srgb),
+        selection: accent.alpha(0.24),
+        backdrop: Color::BLACK.alpha(0.32),
+        skeleton: Color::srgb(0xe5b8b3),
+        online: Color::srgb(0x0a502a),
+        offline: Color::srgb(0x693740),
+        warning: Color::srgb(0x693600),
+        danger: Color::srgb(0x940f1c),
+        code_bg: Color::srgb(0xf7dad7),
+        mention_bg,
+        mention_text,
+        syntax_keyword: Color::srgb(0x701987),
+        syntax_string: Color::srgb(0x135426),
+        syntax_comment: Color::srgb(0x5c333b),
+        syntax_number: Color::srgb(0x962705),
+        syntax_function: Color::srgb(0x144199),
+        syntax_type: Color::srgb(0x693900),
+        syntax_builtin: Color::srgb(0x085063),
+        avatar_bg: [0x822436, 0x7a1f4a, 0x3b3885, 0x1b5c42, 0x753f10, 0x572678].map(Color::srgb),
         avatar_text: Color::srgb(0xffffff),
+        active_row: Color::srgb(0xffe0de),
+        active_edge: Some(accent),
+        badge_bg: mention_bg,
+        badge_text: mention_text,
+        composer_border: hairline,
+        has_prism_rim: true,
+        atmosphere: [0xf04824, 0xe01f66, 0x933be6].map(Color::srgb),
     }
 }
 
 fn iris_dark() -> Palette {
-    let sidebar = Color::srgb(0x171521);
-    let content = Color::srgb(0x1e1b2b);
-    let text = Color::srgb(0xebe8f5);
-    let accent = Color::srgb(0xa38cff);
+    let sidebar = Color::srgb(0x160a33);
+    let content = Color::srgb(0x201047);
+    let text = Color::srgb(0xf4edff);
+    let accent = Color::srgb(0xc982ff);
+    let hairline = Color::srgb(0x43278a);
+    let mention_bg = Color::srgb(0x4d1f85);
+    let mention_text = Color::srgb(0xf2d9ff);
     Palette {
         is_dark: true,
-        window: Color::srgb(0x11101a),
+        window: Color::srgb(0x0c051f),
         sidebar,
         content,
         pane_sidebar: sidebar,
@@ -634,42 +755,52 @@ fn iris_dark() -> Palette {
         row_sidebar: sidebar,
         row_content: content,
         pane_blur: 0.0,
-        raised: Color::srgb(0x282438),
-        hairline: Color::srgb(0x342f47),
+        raised: Color::srgb(0x301a66),
+        hairline,
         text,
-        text_muted: Color::srgb(0xb3adc7),
-        text_faint: Color::srgb(0x9e97b5),
+        text_muted: Color::srgb(0xcfbff5),
+        text_faint: Color::srgb(0xbea9eb),
         accent,
-        accent_text: Color::srgb(0x0f0c1a),
-        selection: accent.alpha(0.28),
-        backdrop: Color::BLACK.alpha(0.4),
-        skeleton: Color::srgb(0x2b273d),
-        online: Color::srgb(0x55cc92),
-        offline: Color::srgb(0x8881a1),
-        warning: Color::srgb(0xe8b256),
-        danger: Color::srgb(0xf27874),
-        code_bg: Color::srgb(0x15131f),
-        mention_bg: Color::srgb(0x382e63),
-        mention_text: Color::srgb(0xd8cfff),
-        syntax_keyword: Color::srgb(0xd69ef2),
-        syntax_string: Color::srgb(0xbfe892),
-        syntax_comment: Color::srgb(0x978fb5),
-        syntax_number: Color::srgb(0xf79574),
-        syntax_function: Color::srgb(0x85b2ff),
-        syntax_type: Color::srgb(0xfacc6e),
-        syntax_builtin: Color::srgb(0x85e0f0),
-        avatar_bg: [0x584294, 0x3b4a8c, 0x7a3b61, 0x2f6650, 0x7a4a2a, 0x2b5f78].map(Color::srgb),
+        accent_text: Color::srgb(0x110524),
+        selection: accent.alpha(0.34),
+        backdrop: Color::BLACK.alpha(0.45),
+        skeleton: Color::srgb(0x371f73),
+        online: Color::srgb(0x57f7c2),
+        offline: Color::srgb(0xa38fd1),
+        warning: Color::srgb(0xffd266),
+        danger: Color::srgb(0xff82ae),
+        code_bg: Color::srgb(0x110729),
+        mention_bg,
+        mention_text,
+        syntax_keyword: Color::srgb(0xff85d8),
+        syntax_string: Color::srgb(0x8ff7c5),
+        syntax_comment: Color::srgb(0xb09de0),
+        syntax_number: Color::srgb(0xffa685),
+        syntax_function: Color::srgb(0x70d6ff),
+        syntax_type: Color::srgb(0xffe075),
+        syntax_builtin: Color::srgb(0x63f5ff),
+        avatar_bg: [0x592ea3, 0x7d266b, 0x1d5485, 0x1a6354, 0x784021, 0x423896].map(Color::srgb),
         avatar_text: text,
+        active_row: Color::srgb(0x3d1e7d),
+        active_edge: Some(accent),
+        badge_bg: mention_bg,
+        badge_text: mention_text,
+        composer_border: hairline,
+        has_prism_rim: true,
+        atmosphere: [0xc475ff, 0xff3eb5, 0x29f5e8].map(Color::srgb),
     }
 }
 
 fn iris_light() -> Palette {
-    let sidebar = Color::srgb(0xf2effa);
-    let content = Color::srgb(0xfaf9fe);
-    let accent = Color::srgb(0x5738c4);
+    let sidebar = Color::srgb(0xdecdfa);
+    let content = Color::srgb(0xf6f2ff);
+    let accent = Color::srgb(0x7b1cb8);
+    let hairline = Color::srgb(0xc6b3f0);
+    let mention_bg = Color::srgb(0xe2c7ff);
+    let mention_text = Color::srgb(0x4c0d7a);
     Palette {
         is_dark: false,
-        window: Color::srgb(0xe8e3f5),
+        window: Color::srgb(0xcfc0f5),
         sidebar,
         content,
         pane_sidebar: sidebar,
@@ -677,32 +808,39 @@ fn iris_light() -> Palette {
         row_sidebar: sidebar,
         row_content: content,
         pane_blur: 0.0,
-        raised: Color::srgb(0xeae5f5),
-        hairline: Color::srgb(0xd4cde6),
-        text: Color::srgb(0x1a1626),
-        text_muted: Color::srgb(0x464059),
-        text_faint: Color::srgb(0x524b66),
+        raised: Color::srgb(0xe6dafc),
+        hairline,
+        text: Color::srgb(0x170836),
+        text_muted: Color::srgb(0x3a2466),
+        text_faint: Color::srgb(0x472f75),
         accent,
         accent_text: Color::srgb(0xffffff),
-        selection: accent.alpha(0.20),
-        backdrop: Color::BLACK.alpha(0.30),
-        skeleton: Color::srgb(0xded9ec),
-        online: Color::srgb(0x15663e),
-        offline: Color::srgb(0x615a75),
-        warning: Color::srgb(0x7c4b00),
-        danger: Color::srgb(0xb52420),
-        code_bg: Color::srgb(0xefecf7),
-        mention_bg: Color::srgb(0xe0d9fa),
-        mention_text: Color::srgb(0x3b228c),
-        syntax_keyword: Color::srgb(0x7326a6),
-        syntax_string: Color::srgb(0x1b6634),
-        syntax_comment: Color::srgb(0x57506b),
-        syntax_number: Color::srgb(0xa33a0f),
-        syntax_function: Color::srgb(0x1d4db8),
-        syntax_type: Color::srgb(0x7a4a00),
-        syntax_builtin: Color::srgb(0x0b6175),
-        avatar_bg: [0x543b8f, 0x33478c, 0x7a325c, 0x24634b, 0x784621, 0x1f5b78].map(Color::srgb),
+        selection: accent.alpha(0.24),
+        backdrop: Color::BLACK.alpha(0.32),
+        skeleton: Color::srgb(0xcfbef2),
+        online: Color::srgb(0x074a2f),
+        offline: Color::srgb(0x523c7d),
+        warning: Color::srgb(0x663800),
+        danger: Color::srgb(0x8c0e2e),
+        code_bg: Color::srgb(0xeae2fa),
+        mention_bg,
+        mention_text,
+        syntax_keyword: Color::srgb(0x8c1275),
+        syntax_string: Color::srgb(0x0f5732),
+        syntax_comment: Color::srgb(0x4a3873),
+        syntax_number: Color::srgb(0x9c2e0a),
+        syntax_function: Color::srgb(0x1241a3),
+        syntax_type: Color::srgb(0x6b3d00),
+        syntax_builtin: Color::srgb(0x06526b),
+        avatar_bg: [0x54269e, 0x7a1f66, 0x184e82, 0x155c4d, 0x753c1a, 0x3b3191].map(Color::srgb),
         avatar_text: Color::srgb(0xffffff),
+        active_row: Color::srgb(0xede0ff),
+        active_edge: Some(accent),
+        badge_bg: mention_bg,
+        badge_text: mention_text,
+        composer_border: hairline,
+        has_prism_rim: true,
+        atmosphere: [0x8b46f7, 0xe833a8, 0x06b6d4].map(Color::srgb),
     }
 }
 
@@ -792,6 +930,9 @@ mod tests {
                     }
                 }
                 pairs.push(("accent_text", p.accent_text, "accent", p.accent));
+                pairs.push(("text", p.text, "active_row", p.active_row));
+                pairs.push(("text_muted", p.text_muted, "active_row", p.active_row));
+                pairs.push(("badge_text", p.badge_text, "badge_bg", p.badge_bg));
                 for bg in p.avatar_bg {
                     pairs.push(("avatar_text", p.avatar_text, "avatar", bg));
                 }
@@ -891,6 +1032,119 @@ mod tests {
         assert!(
             failing.is_empty(),
             "below 4.5:1 over worst-case bg: {failing:#?}"
+        );
+    }
+
+    fn to_srgb(v: f32) -> f32 {
+        let v = v.clamp(0.0, 1.0);
+        if v <= 0.003_130_8 {
+            v * 12.92
+        } else {
+            1.055 * v.powf(1.0 / 2.4) - 0.055
+        }
+    }
+
+    fn srgb_distance(a: Color, b: Color) -> f32 {
+        let dr = to_srgb(a.r) - to_srgb(b.r);
+        let dg = to_srgb(a.g) - to_srgb(b.g);
+        let db = to_srgb(a.b) - to_srgb(b.b);
+        (dr * dr + dg * dg + db * db).sqrt()
+    }
+
+    #[test]
+    fn presets_are_visually_distinct() {
+        let mut too_close: Vec<String> = Vec::new();
+        for dark_mode in [true, false] {
+            let mode_name = if dark_mode { "dark" } else { "light" };
+            let palettes: Vec<(ThemePreset, Palette)> = ThemePreset::ALL
+                .into_iter()
+                .map(|preset| (preset, palette(preset, dark_mode)))
+                .collect();
+            for (i, (a_preset, a)) in palettes.iter().enumerate() {
+                for (b_preset, b) in &palettes[i + 1..] {
+                    let sidebar_d = srgb_distance(a.sidebar, b.sidebar);
+                    let content_d = srgb_distance(a.content, b.content);
+                    let accent_d = srgb_distance(a.accent, b.accent);
+                    // Require meaningful perceptual sRGB separation in both surfaces and accents
+                    // so themes never collapse into subtle greyscale tints of each other.
+                    let surface_min = if dark_mode { 0.07 } else { 0.09 };
+                    if sidebar_d.max(content_d) < surface_min {
+                        too_close.push(format!(
+                            "{a_preset:?} vs {b_preset:?} ({mode_name}) surfaces too close: sidebar={sidebar_d:.3}, content={content_d:.3}"
+                        ));
+                    }
+                    if accent_d < 0.25 {
+                        too_close.push(format!(
+                            "{a_preset:?} vs {b_preset:?} ({mode_name}) accents too close: accent={accent_d:.3}"
+                        ));
+                    }
+                }
+            }
+        }
+        assert!(too_close.is_empty(), "themes too similar: {too_close:#?}");
+    }
+
+    #[test]
+    fn palette_over_procedural_mesh_meets_wcag_aa() {
+        let mut failing: Vec<String> = Vec::new();
+        for preset in ThemePreset::ALL {
+            for dark_mode in [true, false] {
+                let mode_name = if dark_mode { "dark" } else { "light" };
+                let solid = palette(preset, dark_mode);
+                let (_, _, rgba) = crate::background::test_mesh_rgba(preset, &solid);
+                // Find the extreme background pixel against text polarity: brightest pixel in dark
+                // mode, darkest pixel in light mode.
+                let mut worst = solid.window;
+                for px in rgba.as_chunks::<4>().0 {
+                    let c = Color::srgb(
+                        (u32::from(px[0]) << 16) | (u32::from(px[1]) << 8) | u32::from(px[2]),
+                    );
+                    if (dark_mode && c.luminance() > worst.luminance())
+                        || (!dark_mode && c.luminance() < worst.luminance())
+                    {
+                        worst = c;
+                    }
+                }
+                for strength in [BackgroundStrength::Subtle, BackgroundStrength::Balanced] {
+                    let p = solid.with_background(BackgroundStyle::Mesh, strength, false);
+                    for (bg_name, pane) in [
+                        ("pane_sidebar", p.pane_sidebar),
+                        ("pane_content", p.pane_content),
+                    ] {
+                        let effective = composite_over(pane, worst);
+                        for (fg_name, fg) in [
+                            ("text", p.text),
+                            ("text_muted", p.text_muted),
+                            ("text_faint", p.text_faint),
+                        ] {
+                            let ratio = contrast(fg, effective);
+                            if ratio < 4.5 {
+                                failing.push(format!(
+                                    "{preset:?}/{mode_name}/{strength:?}: {fg_name} on {bg_name} over Mesh peak: {ratio:.2}:1"
+                                ));
+                            }
+                        }
+                    }
+                }
+                let vivid =
+                    solid.with_background(BackgroundStyle::Mesh, BackgroundStrength::Vivid, false);
+                for (bg_name, pane) in [
+                    ("pane_sidebar", vivid.pane_sidebar),
+                    ("pane_content", vivid.pane_content),
+                ] {
+                    let effective = composite_over(pane, worst);
+                    let ratio = contrast(vivid.text, effective);
+                    if ratio < 4.5 {
+                        failing.push(format!(
+                            "{preset:?}/{mode_name}/Vivid: text on {bg_name} over Mesh peak: {ratio:.2}:1"
+                        ));
+                    }
+                }
+            }
+        }
+        assert!(
+            failing.is_empty(),
+            "below 4.5:1 over procedural Mesh peak: {failing:#?}"
         );
     }
 }

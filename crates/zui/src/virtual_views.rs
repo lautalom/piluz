@@ -34,29 +34,31 @@ fn view_row<S: HasViewState>(
         (Some(a), b) => std::mem::discriminant(a) == std::mem::discriminant(b),
         (None, _) => false,
     };
-    row()
-        .key(key)
-        .role("button")
-        .label(a11y)
-        .checked(active)
-        .h(28.0)
-        .px(16.0)
-        .center_y()
-        .justify_between()
-        .fill(if active { p.raised } else { p.row_sidebar })
-        .hover(p.raised)
-        .on_press(move |s: &mut S| shortcuts::open_view(s.view_state_mut(), view.clone()))
-        .child(
-            text(label)
-                .key("name")
-                .font(BODY)
-                .color(p.text)
-                .grow(1.0)
-                .min_w(0.0)
-                .truncate()
-                .a11y_hidden(),
-        )
-        .children(unread_badge(p, badge))
+    p.apply_active_row(
+        row()
+            .key(key)
+            .role("button")
+            .label(a11y)
+            .checked(active)
+            .h(28.0)
+            .px(16.0)
+            .center_y()
+            .justify_between(),
+        active,
+    )
+    .hover(p.raised)
+    .on_press(move |s: &mut S| shortcuts::open_view(s.view_state_mut(), view.clone()))
+    .child(
+        text(label)
+            .key("name")
+            .font(BODY)
+            .color(p.text)
+            .grow(1.0)
+            .min_w(0.0)
+            .truncate()
+            .a11y_hidden(),
+    )
+    .children(unread_badge(p, badge))
 }
 
 /// `name`, followed by a count of messages, read or not, when there are any.
