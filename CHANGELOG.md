@@ -4,6 +4,17 @@ Changes to Piluz are listed here. The format follows [Keep a Changelog](https://
 
 ## [Unreleased]
 
+### Added
+
+- Three more Channel indicator styles in Settings → Appearance: text only, a color square, and a tinted card. A card has the Channel's color behind its header and a softer tint behind its Topics, and its text keeps WCAG 2.2 AA contrast in every theme and over `Subtle` and `Balanced` window backgrounds.
+- A marker for each Channel in "Customize channel": dot, square, diamond, hash, or none, in place of what the indicator style draws. A Channel has a marker shape or an emoji. Shapes are saved per Account and Channel in `settings.json` as `channel_markers`.
+
+### Changed
+
+- The sidebar shows Channels as text only by default, without the color dot. The dot is still available as "Color dot" in Settings → Appearance. If you had kept the dot as the default, choose it again there.
+- "Customize channel" scrolls when the window is too short for it.
+- Colored Channel names keep more of their color over the built-in backgrounds of dark themes.
+
 ## [0.19.0] - 2027-01-01
 
 ### Added

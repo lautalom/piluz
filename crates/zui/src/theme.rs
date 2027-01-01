@@ -192,43 +192,188 @@ pub(crate) fn contrast_ratio(a: Color, b: Color) -> f32 {
     la.max(lb) / la.min(lb)
 }
 
-/// Adjusts a Channel's color so it remains legible (WCAG 2.2 AA, >= 4.5:1) when used as text on
-/// the sidebar's resting, hover, and active surfaces, including translucent panes over a window
-/// background.
-pub(crate) fn legible_channel_color(color: Color, p: &Palette) -> Color {
-    const MIN_CONTRAST: f32 = 4.5;
-    let worst_pane = (p.pane_sidebar.a < 1.0).then(|| {
-        let worst_under = if p.is_dark {
-            Color::WHITE
-        } else {
-            Color::BLACK
+/// Least contrast of text against what it is drawn on (WCAG 2.2 AA).
+const MIN_CONTRAST: f32 = 4.5;
+
+/// The sidebar pane over the part of a window background that is worst for text, when the pane is
+/// translucent.
+fn worst_sidebar_pane(p: &Palette) -> Option<Color> {
+    (p.pane_sidebar.a < 1.0).then(|| {
+        // Only a custom image is blurred, and it can have any color. The patterns mix the window's
+        // color with those of the atmosphere, so none of their pixels is brighter than the
+        // brightest of these. A mix can be darker than all of them, though.
+        let worst_under = match (p.is_dark, p.pane_blur > 0.0) {
+            (true, true) => Color::WHITE,
+            (true, false) => p.atmosphere.into_iter().fold(p.window, |brightest, c| {
+                if c.luminance() > brightest.luminance() {
+                    c
+                } else {
+                    brightest
+                }
+            }),
+            (false, _) => Color::BLACK,
         };
         composite_over(p.pane_sidebar, worst_under)
-    });
-    let min_contrast = |c: Color| {
-        [p.sidebar, p.raised, p.active_row]
-            .into_iter()
-            .chain(worst_pane)
-            .map(|bg| contrast_ratio(c, bg))
-            .fold(f32::INFINITY, f32::min)
-    };
-    if min_contrast(color) >= MIN_CONTRAST {
+    })
+}
+
+fn min_contrast(ink: Color, surfaces: &[Color]) -> f32 {
+    surfaces
+        .iter()
+        .map(|&bg| contrast_ratio(ink, bg))
+        .fold(f32::INFINITY, f32::min)
+}
+
+/// Moves `color` towards `text` only as far as it takes to read it on every one of `surfaces`.
+fn legible_on(color: Color, text: Color, surfaces: &[Color]) -> Color {
+    if min_contrast(color, surfaces) >= MIN_CONTRAST {
         return color;
     }
-    if min_contrast(p.text) < MIN_CONTRAST {
-        return p.text;
+    if min_contrast(text, surfaces) < MIN_CONTRAST {
+        return text;
     }
     let mut lo = 0.0_f32;
     let mut hi = 1.0_f32;
     for _ in 0..16 {
         let mid = 0.5 * (lo + hi);
-        if min_contrast(mix_color(color, p.text, mid)) >= MIN_CONTRAST {
+        if min_contrast(mix_color(color, text, mid), surfaces) >= MIN_CONTRAST {
             hi = mid;
         } else {
             lo = mid;
         }
     }
-    mix_color(color, p.text, hi)
+    mix_color(color, text, hi)
+}
+
+/// Adjusts a Channel's color so it remains legible (WCAG 2.2 AA, >= 4.5:1) when used as text on
+/// the sidebar's resting, hover, and active surfaces, including translucent panes over a window
+/// background.
+pub(crate) fn legible_channel_color(color: Color, p: &Palette) -> Color {
+    let surfaces: Vec<Color> = [p.sidebar, p.raised, p.active_row]
+        .into_iter()
+        .chain(worst_sidebar_pane(p))
+        .collect();
+    legible_on(color, p.text, &surfaces)
+}
+
+/// The tints and inks of a Channel drawn as a card in the sidebar.
+///
+/// The card's fill lies under both parts and the header adds its own on top, so the header is
+/// always the stronger tint. Every text color of [`Self::header`] and [`Self::topics`] meets WCAG
+/// 2.2 AA on the rows of that part, at rest, hovered, and active.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub(crate) struct ChannelCard {
+    /// Translucent fill of the whole card, and all there is behind its Topics.
+    pub fill: Color,
+    pub border: Color,
+    /// The palette for the Channel's header, whose `row_sidebar` is the header's own fill.
+    pub header: Palette,
+    /// The palette for everything under the header.
+    pub topics: Palette,
+    /// The Channel's color, legible as text on the header.
+    pub marker: Color,
+}
+
+impl ChannelCard {
+    /// The card of a Channel with `color`, or a neutral one without. A `muted` Channel has half
+    /// the tint.
+    pub(crate) fn new(color: Option<Color>, muted: bool, p: &Palette) -> Self {
+        let color = color.unwrap_or(p.text_muted);
+        // Colors are linear: on a dark pane, a light color needs far less opacity than a dark one
+        // for the same tint.
+        let (header, topics) = if p.is_dark {
+            let header = (0.055 / color.luminance().max(0.001)).min(0.16);
+            (header, header * 0.4)
+        } else {
+            (0.34, 0.14)
+        };
+        // Over a busy window background there can be little contrast to spare, so the tints give
+        // way until the plain text color can be read.
+        let mut scale = 1.0_f32;
+        while scale > 0.2 && !Self::tinted(color, header * scale, topics * scale, p).is_legible(p) {
+            scale -= 0.1;
+        }
+        if muted {
+            scale *= 0.5;
+        }
+        let mut card = Self::tinted(color, header * scale, topics * scale, p);
+        for part in [CardPart::Header, CardPart::Topics] {
+            let surfaces = card.surfaces(part, p);
+            let inks = card.palette_mut(part);
+            for ink in [
+                &mut inks.text_muted,
+                &mut inks.text_faint,
+                &mut inks.warning,
+            ] {
+                *ink = legible_on(*ink, p.text, &surfaces);
+            }
+            if part == CardPart::Header {
+                card.marker = legible_on(color, p.text, &surfaces);
+            }
+        }
+        card
+    }
+
+    fn tinted(color: Color, header: f32, topics: f32, p: &Palette) -> Self {
+        // Hover colors are drawn over the fill of the row, so a translucent one keeps the tint.
+        let raised = p.text.alpha(if p.is_dark { 0.035 } else { 0.08 });
+        let part = |row: Color, tint: f32| Palette {
+            row_sidebar: row,
+            raised,
+            active_row: mix_color(p.active_row, color, tint),
+            active_edge: Some(p.active_edge.unwrap_or(p.accent)),
+            ..*p
+        };
+        Self {
+            fill: color.alpha(topics),
+            border: mix_color(p.hairline, color, 0.35),
+            header: part(color.alpha(header), header),
+            topics: part(Color::TRANSPARENT, topics),
+            marker: color,
+        }
+    }
+
+    fn is_legible(&self, p: &Palette) -> bool {
+        [CardPart::Header, CardPart::Topics]
+            .iter()
+            .all(|&part| min_contrast(p.text, &self.surfaces(part, p)) >= MIN_CONTRAST)
+    }
+
+    fn palette_mut(&mut self, part: CardPart) -> &mut Palette {
+        match part {
+            CardPart::Header => &mut self.header,
+            CardPart::Topics => &mut self.topics,
+        }
+    }
+
+    /// Every opaque color a row of `part` can have behind its text in the sidebar of `p`.
+    fn surfaces(&self, part: CardPart, p: &Palette) -> Vec<Color> {
+        let mut out = Vec::with_capacity(5);
+        for pane in [Some(p.sidebar), worst_sidebar_pane(p)]
+            .into_iter()
+            .flatten()
+        {
+            out.extend(self.rows_over(part, pane));
+        }
+        out
+    }
+
+    /// A row of `part` over an opaque `pane`: at rest, hovered, and active.
+    fn rows_over(&self, part: CardPart, pane: Color) -> [Color; 3] {
+        let rows = match part {
+            CardPart::Header => &self.header,
+            CardPart::Topics => &self.topics,
+        };
+        let rest = composite_over(rows.row_sidebar, composite_over(self.fill, pane));
+        [rest, composite_over(rows.raised, rest), rows.active_row]
+    }
+}
+
+/// The parts of a [`ChannelCard`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum CardPart {
+    Header,
+    Topics,
 }
 
 /// Whether `prefs` resolves to dark mode given the OS `system_dark` polarity.
@@ -1302,5 +1447,155 @@ mod tests {
             failing.is_empty(),
             "low contrast channel colors: {failing:#?}"
         );
+    }
+
+    /// The pixel of the procedural Mesh of `preset` that is worst for text.
+    fn worst_mesh_pixel(preset: ThemePreset, solid: &Palette) -> Color {
+        let (_, _, rgba) = crate::background::test_mesh_rgba(preset, solid);
+        let mut worst = solid.window;
+        for px in rgba.as_chunks::<4>().0 {
+            let c =
+                Color::srgb((u32::from(px[0]) << 16) | (u32::from(px[1]) << 8) | u32::from(px[2]));
+            if (c.luminance() > worst.luminance()) == solid.is_dark {
+                worst = c;
+            }
+        }
+        worst
+    }
+
+    /// Each palette with the opaque colors its sidebar can have: solid, and `Subtle` and
+    /// `Balanced` over the worst of a custom image and of the Mesh.
+    fn sidebars() -> Vec<(String, Palette, Vec<Color>)> {
+        let mut out = Vec::new();
+        for preset in ThemePreset::ALL {
+            for dark_mode in [true, false] {
+                let solid = palette(preset, dark_mode);
+                let name = format!("{preset:?} dark={dark_mode}");
+                out.push((format!("{name} solid"), solid, vec![solid.sidebar]));
+                let worst_image = if dark_mode {
+                    Color::WHITE
+                } else {
+                    Color::BLACK
+                };
+                for (style, under) in [
+                    (BackgroundStyle::Custom, worst_image),
+                    (BackgroundStyle::Mesh, worst_mesh_pixel(preset, &solid)),
+                ] {
+                    for strength in [BackgroundStrength::Subtle, BackgroundStrength::Balanced] {
+                        let p = solid.with_background(style, strength, true);
+                        let panes = vec![p.sidebar, composite_over(p.pane_sidebar, under)];
+                        out.push((format!("{name} {style:?}/{strength:?}"), p, panes));
+                    }
+                }
+            }
+        }
+        out
+    }
+
+    fn card_colors() -> Vec<Option<Color>> {
+        crate::channel_list::CHANNEL_COLOR_PALETTE
+            .iter()
+            .copied()
+            .chain(["#000000", "#ffffff", "#222222", "#eeeeee", "#ff0000"])
+            .map(crate::view::parse_hex_color)
+            .chain([None])
+            .collect()
+    }
+
+    #[test]
+    fn channel_card_text_meets_wcag_aa_across_all_presets() {
+        let mut failing: Vec<String> = Vec::new();
+        for (name, p, panes) in sidebars() {
+            for color in card_colors() {
+                for muted in [false, true] {
+                    let card = ChannelCard::new(color, muted, &p);
+                    for (part, rows) in [
+                        (CardPart::Header, &card.header),
+                        (CardPart::Topics, &card.topics),
+                    ] {
+                        let states = ["rest", "hover", "active"];
+                        for (state, bg) in panes
+                            .iter()
+                            .flat_map(|&pane| states.into_iter().zip(card.rows_over(part, pane)))
+                        {
+                            for (ink_name, ink) in [
+                                ("text", rows.text),
+                                ("text_muted", rows.text_muted),
+                                ("text_faint", rows.text_faint),
+                                ("warning", rows.warning),
+                            ] {
+                                let ratio = contrast(ink, bg);
+                                if ratio < 4.49 {
+                                    failing.push(format!(
+                                        "{name} {color:?} muted={muted} {part:?} {state}: {ink_name} {ratio:.2}:1"
+                                    ));
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        assert!(
+            failing.is_empty(),
+            "{} below 4.5:1: {:#?}",
+            failing.len(),
+            &failing[..failing.len().min(20)]
+        );
+    }
+
+    #[test]
+    fn channel_card_rows_stay_apart() {
+        for (name, p, _) in sidebars() {
+            for color in card_colors() {
+                let card = ChannelCard::new(color, false, &p);
+                let muted = ChannelCard::new(color, true, &p);
+                let what = format!("{name} {color:?}");
+                assert!(card.fill.a > 0.0, "{what}: the Topics have a tint");
+                assert!(
+                    card.header.row_sidebar.a > card.fill.a * 1.5,
+                    "{what}: {} over {}",
+                    card.header.row_sidebar.a,
+                    card.fill.a
+                );
+                assert!(muted.fill.a < card.fill.a, "{what}: muted");
+                assert!(
+                    muted.header.row_sidebar.a < card.header.row_sidebar.a,
+                    "{what}: muted"
+                );
+                for (part, rows) in [
+                    (CardPart::Header, &card.header),
+                    (CardPart::Topics, &card.topics),
+                ] {
+                    let [rest, hover, _] = card.rows_over(part, p.sidebar);
+                    let moved = srgb_distance(rest, hover);
+                    assert!(moved > 0.03, "{what} {part:?}: hover moves {moved:.3}");
+                    assert!(rows.active_edge.is_some(), "{what}: the active row's edge");
+                    assert_eq!(rows.active_row.a, 1.0, "{what}");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn the_worst_pane_is_at_least_as_bad_as_the_mesh() {
+        for preset in ThemePreset::ALL {
+            for dark_mode in [true, false] {
+                let solid = palette(preset, dark_mode);
+                let p =
+                    solid.with_background(BackgroundStyle::Mesh, BackgroundStrength::Vivid, false);
+                let drawn = composite_over(p.pane_sidebar, worst_mesh_pixel(preset, &solid));
+                let assumed = worst_sidebar_pane(&p).unwrap_or(p.sidebar);
+                let (drawn, assumed) = (drawn.luminance(), assumed.luminance());
+                assert!(
+                    if dark_mode {
+                        assumed >= drawn
+                    } else {
+                        assumed <= drawn
+                    },
+                    "{preset:?} dark={dark_mode}: {assumed} for {drawn}"
+                );
+            }
+        }
     }
 }

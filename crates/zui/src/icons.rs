@@ -99,6 +99,30 @@ line_icon!(
     r#"<circle cx="8" cy="8" r="5.5"/><path d="M8 5V8.5M8 10.9V11"/>"#
 );
 
+line_icon!(
+    HASH,
+    "piluz-hash",
+    r#"<path d="M6.5 2.75L5.25 13.25M10.75 2.75L9.5 13.25M3 6H13.25M2.75 10H13"/>"#
+);
+
+line_icon!(
+    AUTO,
+    "piluz-auto",
+    r#"<circle cx="8" cy="8" r="5.5" stroke-dasharray="2.2 2.1"/>"#
+);
+
+line_icon!(
+    NO_MARKER,
+    "piluz-no-marker",
+    r#"<circle cx="8" cy="8" r="5.5"/><path d="M4.2 11.8L11.8 4.2"/>"#
+);
+
+pub(crate) static DIAMOND: Icon = Icon {
+    name: "piluz-diamond",
+    view: 16.0,
+    body: r#"<path d="M8 1.5L14.5 8L8 14.5L1.5 8Z" fill="currentColor" stroke="currentColor" stroke-width="1" stroke-linejoin="round"/>"#,
+};
+
 pub(crate) static STAR_FILLED: Icon = Icon {
     name: "piluz-star-filled",
     view: 16.0,

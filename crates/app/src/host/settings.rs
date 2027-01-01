@@ -223,6 +223,14 @@ mod tests {
                 emoji: Some("🚀".to_owned()),
             },
         );
+        change(
+            &mut first,
+            SettingsChange::ChannelMarker {
+                account_id: acct_id.clone(),
+                channel_id: zmodel::ChannelId(8),
+                marker: zmodel::ChannelMarker::Diamond,
+            },
+        );
         assert_eq!(
             AppSettings::load(dir.path())?,
             AppSettings {
@@ -244,6 +252,10 @@ mod tests {
                     channel_emojis: std::collections::BTreeMap::from([(
                         "acct-1:7".to_owned(),
                         "🚀".to_owned()
+                    )]),
+                    channel_markers: std::collections::BTreeMap::from([(
+                        "acct-1:8".to_owned(),
+                        zmodel::ChannelMarker::Diamond
                     )]),
                     ..UserPreferences::default()
                 },
@@ -273,6 +285,10 @@ mod tests {
                 channel_emojis: std::collections::BTreeMap::from([(
                     "acct-1:7".to_owned(),
                     "🚀".to_owned()
+                )]),
+                channel_markers: std::collections::BTreeMap::from([(
+                    "acct-1:8".to_owned(),
+                    zmodel::ChannelMarker::Diamond
                 )]),
                 ..UserPreferences::default()
             }
@@ -305,22 +321,31 @@ mod tests {
         change(
             &mut second,
             SettingsChange::ChannelEmoji {
-                account_id: acct_id,
+                account_id: acct_id.clone(),
                 channel_id: zmodel::ChannelId(7),
                 emoji: None,
+            },
+        );
+        change(
+            &mut second,
+            SettingsChange::ChannelMarker {
+                account_id: acct_id,
+                channel_id: zmodel::ChannelId(8),
+                marker: zmodel::ChannelMarker::Default,
             },
         );
         let json = fs::read_to_string(dir.path().join(AppSettings::FILE_NAME))?;
         assert!(
             !json.contains("sidebar_width")
                 && !json.contains("channel_emojis")
+                && !json.contains("channel_markers")
                 && json.contains("dm_list_width")
         );
         Ok(())
     }
 
     #[test]
-    fn removing_an_account_clears_its_channel_emojis() -> Result<(), StoreError> {
+    fn removing_an_account_clears_its_channel_emojis_and_markers() -> Result<(), StoreError> {
         let dir = tempfile::tempdir()?;
         let mut h = host(dir.path());
         let a1 = zmodel::AccountId("acct-1".to_owned());
@@ -349,16 +374,33 @@ mod tests {
                 emoji: Some("🚀".to_owned()),
             },
         );
+        for (account_id, marker) in [
+            (&a1, zmodel::ChannelMarker::Hash),
+            (&a2, zmodel::ChannelMarker::None),
+        ] {
+            change(
+                &mut h,
+                SettingsChange::ChannelMarker {
+                    account_id: account_id.clone(),
+                    channel_id: zmodel::ChannelId(5),
+                    marker,
+                },
+            );
+        }
         h.remove_account_from_main(a1);
         let loaded = AppSettings::load(dir.path())?;
+        assert_eq!(
+            loaded.prefs.channel_markers,
+            std::collections::BTreeMap::from([(
+                "acct-2:5".to_owned(),
+                zmodel::ChannelMarker::None
+            )])
+        );
         assert_eq!(
             loaded.prefs.channel_emojis,
             std::collections::BTreeMap::from([("acct-2:9".to_owned(), "🚀".to_owned())])
         );
-        assert_eq!(
-            h.view.shared.prefs.channel_emojis,
-            loaded.prefs.channel_emojis
-        );
+        assert_eq!(h.view.shared.prefs, loaded.prefs);
         Ok(())
     }
 
