@@ -53,12 +53,12 @@
         <a class="text-link" href="https://github.com/lautalom/piluz">View source</a>
       </div>
       <figure class="media">
-        <video class="shot shot--video" muted loop playsinline preload="metadata" poster="assets/benchmark-v3-poster.png" aria-label="Piluz benchmark animation comparing launch time, memory usage, and process count against Zulip Desktop on Linux x86_64" data-video>
-          <source src="assets/benchmark-v3.webm" type="video/webm">
-          <source src="assets/benchmark-v3.mp4" type="video/mp4">
+        <video class="shot shot--video" muted loop playsinline preload="metadata" poster="assets/benchmark-v4-poster.png" aria-label="Piluz demo loop comparing launch time, memory usage, and process count against Zulip Desktop, then showing channels, DM inbox, MCP agents, profile and status settings, appearance themes, and light mode" data-video>
+          <source src="assets/benchmark-v4.webm" type="video/webm">
+          <source src="assets/benchmark-v4.mp4" type="video/mp4">
         </video>
         <figcaption class="media__foot">
-          <span>Benchmark loop on Linux x86_64</span>
+          <span>Benchmark and feature loop on Linux x86_64</span>
           <button class="btn btn--quiet btn--sm" type="button" data-video-toggle hidden>Pause</button>
         </figcaption>
       </figure>
@@ -104,36 +104,62 @@
       <div class="section__head">
         <h2 id="demo-title">Try the interface</h2>
         <div class="demo-bar">
-          <span class="demo-hint">Filter channels, switch topics, toggle tasks, or send a test message.</span>
+          <span class="demo-hint">Switch themes, open channels or Settings, schedule a send, or inspect MCP agents.</span>
           <button class="btn btn--quiet btn--sm" type="button" data-demo-reset hidden>Reset demo</button>
         </div>
       </div>
 
-      <div class="app-demo" data-demo role="region" aria-label="Interactive Piluz demo">
+      <div class="app-demo" data-demo data-mode="dark" data-theme="default" data-bg="none" role="region" aria-label="Interactive Piluz demo">
         <aside class="app-sidebar" id="demo-sidebar" data-demo-sidebar aria-label="Demo navigation">
           <div class="app-org">
             <span class="app-org__badge" aria-hidden="true">PD</span>
             <span class="app-org__name">Piluz Demo</span>
             <span class="app-org__dot" title="Connected" aria-hidden="true"></span>
+            <button class="app-icon-btn app-icon-btn--sm app-org__settings" type="button" data-demo-settings-btn aria-label="Settings" title="Settings">
+              <svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.4" aria-hidden="true"><circle cx="8" cy="8" r="2.2"/><path d="M8 1.8v1.6M8 12.6v1.6M1.8 8h1.6M12.6 8h1.6M3.6 3.6l1.1 1.1M11.3 11.3l1.1 1.1M12.4 3.6l-1.1 1.1M4.7 11.3l-1.1 1.1" stroke-linecap="round"/></svg>
+            </button>
             <button class="app-icon-btn app-sidebar-close" type="button" data-demo-sidebar-toggle aria-label="Close sidebar" aria-controls="demo-sidebar" aria-expanded="false">
               <svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" aria-hidden="true"><path d="M12 4 4 12M4 4l8 8"/></svg>
             </button>
           </div>
 
-          <div class="app-nav-group" data-demo-views></div>
+          <div class="app-sidebar__scroll">
+            <div class="app-nav-group" data-demo-views></div>
 
-          <div class="app-section-head">
-            <span class="app-section-label">Channels</span>
-            <button class="app-icon-btn app-icon-btn--sm" type="button" data-demo-filter-toggle aria-label="Filter channels and topics" aria-expanded="false" title="Filter channels and topics">
-              <svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" aria-hidden="true"><circle cx="7" cy="7" r="4.25"/><path d="m10.2 10.2 3.1 3.1" stroke-linecap="round"/></svg>
+            <div class="app-section-head">
+              <span class="app-section-label">Channels</span>
+              <span class="app-section-actions">
+                <button class="app-icon-btn app-icon-btn--sm" type="button" data-demo-filter-toggle aria-label="Filter channels and topics" aria-expanded="false" title="Filter channels and topics">
+                  <svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" aria-hidden="true"><circle cx="7" cy="7" r="4.25"/><path d="m10.2 10.2 3.1 3.1" stroke-linecap="round"/></svg>
+                </button>
+                <button class="app-icon-btn app-icon-btn--sm" type="button" data-demo-collapse-all aria-label="Collapse all channels" title="Collapse all channels">
+                  <svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" aria-hidden="true"><path d="m4.5 3.5 3.5 3 3.5-3M4.5 12.5 8 9.5l3.5 3" stroke-linecap="round" stroke-linejoin="round"/></svg>
+                </button>
+              </span>
+            </div>
+            <input class="app-filter" type="search" placeholder="Filter channels & topics" aria-label="Filter channels and topics" data-demo-filter hidden>
+            <div class="app-channels" data-demo-channels></div>
+            <button class="app-browse-btn" type="button" data-demo-browse>Browse channels</button>
+
+            <div class="app-section-head app-section-head--plain">
+              <span class="app-section-label">People</span>
+            </div>
+            <div class="app-people" data-demo-people></div>
+          </div>
+
+          <div class="app-sidebar__foot">
+            <button class="app-status-row" type="button" data-demo-status-row title="Availability and custom status">
+              <span class="app-dot app-dot--online" data-demo-status-dot aria-hidden="true"></span>
+              <span class="app-status-row__meta">
+                <span class="app-status-row__name">Ada Lovelace</span>
+                <span class="app-status-row__text" data-demo-status-text>Online</span>
+              </span>
+            </button>
+            <button class="app-mcp-bar" type="button" data-demo-mcp-btn title="Connected MCP agents">
+              <span class="app-dot app-dot--online" aria-hidden="true"></span>
+              <span data-demo-mcp-label>MCP Claude Code, Codex</span>
             </button>
           </div>
-          <input class="app-filter" type="search" placeholder="Filter channels & topics" aria-label="Filter channels and topics" data-demo-filter hidden>
-          <div class="app-channels" data-demo-channels></div>
-          <button class="app-browse-btn" type="button" data-demo-browse>Browse channels</button>
-
-          <div class="app-section-label">People</div>
-          <div class="app-people" data-demo-people></div>
         </aside>
 
         <div class="app-main" data-demo-main>
@@ -146,6 +172,8 @@
               <span class="app-topbar__sub" data-demo-subtitle></span>
             </div>
             <div class="app-topbar__right">
+              <button class="btn btn--quiet btn--sm" type="button" data-demo-compact hidden>Compact</button>
+              <button class="btn btn--quiet btn--sm" type="button" data-demo-inbox-filter hidden>All</button>
               <button class="btn btn--quiet btn--sm" type="button" data-demo-mark-read hidden>Mark read</button>
               <button class="app-icon-btn" type="button" data-demo-mute-topic aria-label="Mute topic" title="Mute topic" hidden>
                 <svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.4" aria-hidden="true"><path d="M8 2a4 4 0 0 0-4 4v2.5L2.5 11h11L12 8.5V6a4 4 0 0 0-4-4Z"/><path d="M6.5 12.5a1.5 1.5 0 0 0 3 0"/></svg>
@@ -153,11 +181,26 @@
             </div>
           </header>
 
+          <div class="app-banner" role="status" data-demo-banner hidden>
+            <span data-demo-banner-text></span>
+            <button class="app-icon-btn app-icon-btn--sm" type="button" data-demo-banner-close aria-label="Dismiss notice">
+              <svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" aria-hidden="true"><path d="M12 4 4 12M4 4l8 8"/></svg>
+            </button>
+          </div>
+
           <div class="app-body" data-demo-body></div>
+
+          <div class="app-schedule-menu" data-demo-schedule-menu role="menu" aria-label="Schedule message" hidden>
+            <span class="app-schedule-menu__label">Send later</span>
+            <button type="button" role="menuitem" data-demo-schedule="in 1 hour">In 1 hour</button>
+            <button type="button" role="menuitem" data-demo-schedule="tomorrow at 9:00 AM">Tomorrow, 9:00 AM</button>
+            <button type="button" role="menuitem" data-demo-schedule="Monday at 9:00 AM">Monday, 9:00 AM</button>
+          </div>
 
           <form class="app-composer" data-demo-composer hidden>
             <input class="app-composer__input" type="text" placeholder="Message #general > Welcome" aria-label="Message composer" data-demo-input>
             <div class="app-composer__actions">
+              <button class="btn btn--quiet btn--sm" type="button" data-demo-schedule-btn aria-expanded="false">Schedule</button>
               <button class="btn btn--primary btn--sm" type="submit">Send</button>
             </div>
           </form>
@@ -165,7 +208,7 @@
 
         <noscript>
           <div class="app-noscript">
-            <img class="shot shot--app" src="assets/screen-daily-v2.png" width="2048" height="1360" alt="Piluz channel view with unified sidebar, checklist widget, reactions, and rendered display math">
+            <img class="shot shot--app" src="assets/screen-daily-v3.png" width="2048" height="1360" alt="Piluz channel view with unified sidebar, checklist widget, reactions, rendered display math, scheduled send button, status row, and MCP indicator">
           </div>
         </noscript>
       </div>
@@ -173,10 +216,14 @@
       <details class="details">
         <summary>Static screenshots</summary>
         <div class="demo-static-grid">
-          <img class="shot shot--app" src="assets/screen-inbox-v2.png" width="2048" height="1360" loading="lazy" alt="Piluz direct message inbox view">
-          <img class="shot shot--app" src="assets/screen-daily-v2.png" width="2048" height="1360" loading="lazy" alt="Piluz channel view with checklist and math">
-          <img class="shot shot--app" src="assets/screen-unread-v2.png" width="2048" height="1360" loading="lazy" alt="Piluz unread view">
-          <img class="shot shot--app" src="assets/screen-channels-v2.png" width="2048" height="1360" loading="lazy" alt="Piluz browse channels dialog">
+          <img class="shot shot--app" src="assets/screen-daily-v3.png" width="2048" height="1360" loading="lazy" alt="Piluz channel view with checklist, display math, Schedule button, status row, and MCP bar">
+          <img class="shot shot--app" src="assets/screen-inbox-v3.png" width="2048" height="1360" loading="lazy" alt="Piluz direct message inbox view with New messages divider and Suggested list">
+          <img class="shot shot--app" src="assets/screen-mcp-v3.png" width="2048" height="1360" loading="lazy" alt="Piluz MCP connections panel showing Claude Code and Codex">
+          <img class="shot shot--app" src="assets/screen-settings-v3.png" width="2048" height="1360" loading="lazy" alt="Piluz Settings Account tab with profile preview, availability toggle, and custom status presets">
+          <img class="shot shot--app" src="assets/screen-appearance-v3.png" width="2048" height="1360" loading="lazy" alt="Piluz Settings Appearance tab showing light mode, six themes, background styles, and channel indicator options">
+          <img class="shot shot--app" src="assets/screen-light-v3.png" width="2048" height="1360" loading="lazy" alt="Piluz main window in Paper light theme with a procedural mesh background">
+          <img class="shot shot--app" src="assets/screen-unread-v3.png" width="2048" height="1360" loading="lazy" alt="Piluz unread view">
+          <img class="shot shot--app" src="assets/screen-channels-v3.png" width="2048" height="1360" loading="lazy" alt="Piluz browse channels dialog">
         </div>
       </details>
     </section>

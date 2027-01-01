@@ -454,22 +454,101 @@
       people: demoRoot.querySelector('[data-demo-people]'),
       filter: demoRoot.querySelector('[data-demo-filter]'),
       filterToggle: demoRoot.querySelector('[data-demo-filter-toggle]'),
+      collapseAll: demoRoot.querySelector('[data-demo-collapse-all]'),
       browse: demoRoot.querySelector('[data-demo-browse]'),
+      settingsBtn: demoRoot.querySelector('[data-demo-settings-btn]'),
+      statusRow: demoRoot.querySelector('[data-demo-status-row]'),
+      statusDot: demoRoot.querySelector('[data-demo-status-dot]'),
+      statusText: demoRoot.querySelector('[data-demo-status-text]'),
+      mcpBtn: demoRoot.querySelector('[data-demo-mcp-btn]'),
+      mcpLabel: demoRoot.querySelector('[data-demo-mcp-label]'),
       title: demoRoot.querySelector('[data-demo-title]'),
       subtitle: demoRoot.querySelector('[data-demo-subtitle]'),
-      body: demoRoot.querySelector('[data-demo-body]'),
-      composer: demoRoot.querySelector('[data-demo-composer]'),
-      input: demoRoot.querySelector('[data-demo-input]'),
+      compact: demoRoot.querySelector('[data-demo-compact]'),
+      inboxFilter: demoRoot.querySelector('[data-demo-inbox-filter]'),
       markRead: demoRoot.querySelector('[data-demo-mark-read]'),
       muteTopic: demoRoot.querySelector('[data-demo-mute-topic]'),
+      banner: demoRoot.querySelector('[data-demo-banner]'),
+      bannerText: demoRoot.querySelector('[data-demo-banner-text]'),
+      bannerClose: demoRoot.querySelector('[data-demo-banner-close]'),
+      body: demoRoot.querySelector('[data-demo-body]'),
+      scheduleMenu: demoRoot.querySelector('[data-demo-schedule-menu]'),
+      scheduleBtn: demoRoot.querySelector('[data-demo-schedule-btn]'),
+      composer: demoRoot.querySelector('[data-demo-composer]'),
+      input: demoRoot.querySelector('[data-demo-input]'),
       reset: document.querySelector('[data-demo-reset]'),
       toggles: demoRoot.querySelectorAll('[data-demo-sidebar-toggle]'),
     };
 
+    const CHANNEL_COLORS = ['#38d9a9', '#6c8cff', '#e5b869', '#f07b6e', '#a78bfa', '#45c4e8'];
+    const CHANNEL_EMOJIS = ['', '🚀', '🎨', '🛠️', '🔒'];
+    const THEMES = [
+      { id: 'default', label: 'Default', color: '#6c8cff' },
+      { id: 'paper', label: 'Paper', color: '#d9a04a' },
+      { id: 'grove', label: 'Grove', color: '#38d9a9' },
+      { id: 'ocean', label: 'Ocean', color: '#45c4e8' },
+      { id: 'ember', label: 'Ember', color: '#f07b6e' },
+      { id: 'iris', label: 'Iris', color: '#a78bfa' },
+    ];
+    const STATUS_PRESETS = [
+      { emoji: '🛠', text: 'Busy' },
+      { emoji: '📅', text: 'In a meeting' },
+      { emoji: '🚌', text: 'Commuting' },
+      { emoji: '🏠', text: 'Working remotely' },
+    ];
+    const MCP_CLIENTS = [
+      {
+        id: 'claude',
+        label: 'Claude Code',
+        hint: 'Run in your terminal to add Piluz for your user:',
+        cmd: 'claude mcp add --scope user piluz -- /usr/local/bin/piluz --mcp',
+      },
+      {
+        id: 'codex',
+        label: 'Codex',
+        hint: 'Add to ~/.codex/config.toml:',
+        cmd: '[mcp_servers.piluz]\ncommand = "/usr/local/bin/piluz"\nargs = ["--mcp"]',
+      },
+      {
+        id: 'opencode',
+        label: 'opencode',
+        hint: 'Add to opencode.json (includes permission rule to ask before sending):',
+        cmd: '{\n  "mcp": {\n    "servers": {\n      "piluz": {\n        "type": "local",\n        "command": ["/usr/local/bin/piluz", "--mcp"]\n      }\n    }\n  },\n  "permissions": [\n    { "action": "piluz_send_message", "resource": "*", "effect": "ask" }\n  ]\n}',
+      },
+      {
+        id: 'antigravity',
+        label: 'Antigravity',
+        hint: 'Add to your MCP server configuration:',
+        cmd: '{\n  "mcpServers": {\n    "piluz": {\n      "command": "/usr/local/bin/piluz",\n      "args": ["--mcp"]\n    }\n  }\n}',
+      },
+      {
+        id: 'other',
+        label: 'Other',
+        hint: 'Stdio MCP command:',
+        cmd: '/usr/local/bin/piluz --mcp',
+      },
+    ];
+
+    const systemLight = window.matchMedia && window.matchMedia('(prefers-color-scheme: light)');
+
     const createInitialState = () => ({
       active: { kind: 'topic', channel: 'general', topic: 'Welcome' },
+      settingsTab: 'appearance',
+      mcpClient: 'claude',
       filter: '',
       filterOpen: false,
+      compact: false,
+      inboxArchived: false,
+      banner: '',
+      scheduleOpen: false,
+      mode: 'dark',
+      theme: 'default',
+      background: 'none',
+      channelIndicator: 'dot',
+      sectionFontSize: 13,
+      availability: 'online',
+      statusEmoji: '',
+      statusText: '',
       nextMsgId: 200,
       channels: [
         {
@@ -477,6 +556,7 @@
           name: 'general',
           desc: 'Release coordination, build checks, and daily updates.',
           color: '#38d9a9',
+          emoji: '',
           joined: true,
           muted: false,
           private: false,
@@ -486,6 +566,7 @@
               name: 'Welcome',
               unread: 0,
               muted: false,
+              time: '10:40 AM',
               messages: [
                 {
                   id: 1,
@@ -530,12 +611,13 @@
               name: 'getting started',
               unread: 2,
               muted: false,
+              time: '9:18 AM',
               messages: [
                 {
                   id: 4,
                   author: 'Iago',
                   time: '9:12 AM',
-                  body: 'Welcome to the Piluz demo workspace. Click around topics, toggle reactions, or post a message below.',
+                  body: 'Welcome to the Piluz demo workspace. Open Settings to try themes, status, and channel colors.',
                   reactions: [{ emoji: '👋', count: 3, reacted: false }],
                 },
                 {
@@ -551,6 +633,7 @@
               name: 'lunch',
               unread: 0,
               muted: false,
+              time: '11:55 AM',
               messages: [
                 {
                   id: 6,
@@ -568,20 +651,23 @@
           name: 'design',
           desc: 'Interface layout, typography, and icon drafts.',
           color: '#6c8cff',
+          emoji: '',
           joined: true,
           muted: false,
           private: false,
+          collapsed: false,
           topics: [
             {
               name: 'mockups',
               unread: 2,
               muted: false,
+              time: '10:11 AM',
               messages: [
                 {
                   id: 7,
                   author: 'Ada Lovelace',
                   time: '10:05 AM',
-                  body: 'Updated the sidebar density and unread pill contrast for dark mode.',
+                  body: 'Updated the sidebar density and unread pill contrast for all six themes.',
                   reactions: [{ emoji: '✨', count: 2, reacted: false }],
                 },
                 {
@@ -597,6 +683,7 @@
               name: 'icons',
               unread: 1,
               muted: false,
+              time: 'Yesterday',
               messages: [
                 {
                   id: 9,
@@ -614,14 +701,17 @@
           name: 'ops',
           desc: 'Release pipelines, signing keys, and Docker test runs.',
           color: '#e5b869',
+          emoji: '',
           joined: false,
           muted: false,
           private: false,
+          collapsed: false,
           topics: [
             {
               name: 'releases',
               unread: 0,
               muted: false,
+              time: 'Yesterday',
               messages: [
                 {
                   id: 10,
@@ -639,14 +729,17 @@
           name: 'core-team',
           desc: 'Private coordination for maintainers.',
           color: '#a78bfa',
+          emoji: '',
           joined: true,
           muted: true,
           private: true,
+          collapsed: false,
           topics: [
             {
               name: 'roadmap',
               unread: 0,
               muted: false,
+              time: 'Mon',
               messages: [
                 {
                   id: 11,
@@ -668,6 +761,10 @@
           color: '#67e8f9',
           status: 'online',
           unread: 2,
+          pinned: false,
+          muted: false,
+          archived: false,
+          newAfterId: 101,
           messages: [
             { id: 101, author: 'Iago', time: '10:35 AM', body: 'Did the release notes go out?', reactions: [] },
             { id: 102, author: 'Ada Lovelace', time: '10:37 AM', body: 'Not yet. I am waiting for the macOS build.', reactions: [] },
@@ -683,6 +780,9 @@
           color: '#f59e0b',
           status: 'idle',
           unread: 0,
+          pinned: false,
+          muted: false,
+          archived: false,
           messages: [
             { id: 106, author: 'Cordelia Lear', time: 'Yesterday', body: 'Can one of you check the dark mode contrast on the Unread view?', reactions: [] },
           ],
@@ -694,6 +794,9 @@
           color: '#f472b6',
           status: 'online',
           unread: 0,
+          pinned: false,
+          muted: false,
+          archived: false,
           messages: [
             { id: 107, author: 'Zoe Quinn', time: '3h ago', body: 'Thanks, the crash is gone on Wayland.', reactions: [] },
           ],
@@ -705,23 +808,42 @@
           color: '#94a3b8',
           status: 'online',
           unread: 0,
+          pinned: false,
+          muted: false,
+          archived: false,
           messages: [
             { id: 108, author: 'Ada Lovelace', time: 'Oct 6', body: 'Reading list: Notes on the offline SQLite sync loop.', reactions: [] },
           ],
         },
       ],
+      suggested: [
+        { name: 'Aaron Moor', initials: 'AM', color: '#a78bfa', status: 'online' },
+        { name: 'Beatrice Messina', initials: 'BM', color: '#fb923c', status: 'online' },
+      ],
     });
 
     let state = createInitialState();
+
+    const effectiveMode = () => {
+      if (state.mode === 'system') return systemLight && systemLight.matches ? 'light' : 'dark';
+      return state.mode;
+    };
+
+    const applyAppearance = () => {
+      demoRoot.dataset.mode = effectiveMode();
+      demoRoot.dataset.theme = state.theme;
+      demoRoot.dataset.bg = state.background;
+      demoRoot.style.setProperty('--d-section-size', `${state.sectionFontSize}px`);
+    };
 
     const totalChannelUnreads = (ch) => (
       ch.muted || !ch.joined ? 0 : ch.topics.reduce((sum, t) => sum + (t.muted ? 0 : t.unread), 0)
     );
     const totalUnread = () => (
       state.channels.reduce((sum, c) => sum + totalChannelUnreads(c), 0)
-      + state.dms.reduce((sum, d) => sum + d.unread, 0)
+      + state.dms.reduce((sum, d) => sum + (d.muted || d.archived ? 0 : d.unread), 0)
     );
-    const dmUnread = () => state.dms.reduce((sum, d) => sum + d.unread, 0);
+    const dmUnread = () => state.dms.reduce((sum, d) => sum + (d.muted || d.archived ? 0 : d.unread), 0);
 
     const makeEl = (tag, className, text) => {
       const node = document.createElement(tag);
@@ -741,6 +863,23 @@
       }
     };
 
+    const setBanner = (msg) => {
+      state.banner = msg;
+      if (!els.banner || !els.bannerText) return;
+      if (msg) {
+        els.bannerText.textContent = msg;
+        els.banner.hidden = false;
+      } else {
+        els.banner.hidden = true;
+      }
+    };
+
+    const setScheduleOpen = (open) => {
+      state.scheduleOpen = open;
+      if (els.scheduleMenu) els.scheduleMenu.hidden = !open;
+      if (els.scheduleBtn) els.scheduleBtn.setAttribute('aria-expanded', String(open));
+    };
+
     const syncSidebarAria = (open) => {
       els.toggles.forEach((btn) => btn.setAttribute('aria-expanded', String(open)));
     };
@@ -748,6 +887,8 @@
     const setActive = (target) => {
       state.active = target;
       els.input.value = '';
+      setScheduleOpen(false);
+      setBanner('');
       if (target.kind === 'topic') {
         const ch = state.channels.find((c) => c.id === target.channel);
         const topic = ch && ch.topics.find((t) => t.name === target.topic);
@@ -781,6 +922,13 @@
         els.views.appendChild(btn);
       }
 
+      const joined = state.channels.filter((c) => c.joined);
+      const allCollapsed = joined.length > 0 && joined.every((c) => c.collapsed);
+      if (els.collapseAll) {
+        els.collapseAll.title = allCollapsed ? 'Expand all channels' : 'Collapse all channels';
+        els.collapseAll.setAttribute('aria-label', allCollapsed ? 'Expand all channels' : 'Collapse all channels');
+      }
+
       while (els.channels.firstChild) els.channels.removeChild(els.channels.firstChild);
       const q = state.filter.trim().toLowerCase();
       for (const ch of state.channels) {
@@ -790,26 +938,44 @@
         if (!chMatch && matchingTopics.length === 0) continue;
 
         const isCollapsed = q ? false : Boolean(ch.collapsed);
-        const chBtn = makeEl('button', `app-row app-row--channel${ch.muted ? ' is-muted' : ''}${isCollapsed ? ' is-collapsed' : ''}`);
-        chBtn.type = 'button';
-        chBtn.setAttribute('aria-expanded', String(!isCollapsed));
-        const chLabel = makeEl('span', 'app-row__label');
+        const isChannelActive = state.active.kind === 'channel' && state.active.channel === ch.id;
+        const row = makeEl('div', `app-ch-row${ch.muted ? ' is-muted' : ''}${isCollapsed ? ' is-collapsed' : ''}${isChannelActive ? ' is-active' : ''}`);
+
+        const toggleBtn = makeEl('button', 'app-ch-toggle');
+        toggleBtn.type = 'button';
+        toggleBtn.setAttribute('aria-label', `${isCollapsed ? 'Expand' : 'Collapse'} #${ch.name}`);
+        toggleBtn.setAttribute('aria-expanded', String(!isCollapsed));
         const chev = makeEl('span', 'app-chevron');
         chev.setAttribute('aria-hidden', 'true');
         chev.innerHTML = '<svg viewBox="0 0 12 12" fill="none" stroke="currentColor" stroke-width="1.6"><path d="M2.5 4.25 6 7.75l3.5-3.5" stroke-linecap="round" stroke-linejoin="round"/></svg>';
-        chLabel.appendChild(chev);
-        const dot = makeEl('span', 'app-dot');
-        dot.style.background = ch.muted ? '#5b6270' : ch.color;
-        chLabel.appendChild(dot);
-        chLabel.appendChild(document.createTextNode(`#${ch.name}`));
-        chBtn.appendChild(chLabel);
-        const chCount = totalChannelUnreads(ch);
-        if (chCount > 0) chBtn.appendChild(makeEl('span', 'app-badge', String(chCount)));
-        chBtn.addEventListener('click', () => {
+        toggleBtn.appendChild(chev);
+        toggleBtn.addEventListener('click', () => {
           ch.collapsed = !ch.collapsed;
           renderSidebar();
         });
-        els.channels.appendChild(chBtn);
+        row.appendChild(toggleBtn);
+
+        const nameBtn = makeEl('button', `app-ch-name${ch.muted ? ' is-muted' : ''}${state.channelIndicator === 'name' && !ch.muted ? ' app-ch-name--colored' : ''}`);
+        nameBtn.type = 'button';
+        const label = makeEl('span', 'app-row__label');
+        if (ch.emoji) {
+          label.appendChild(makeEl('span', 'app-ch-emoji', ch.emoji));
+        } else if (state.channelIndicator === 'dot') {
+          const dot = makeEl('span', 'app-dot');
+          dot.style.background = ch.muted ? '#5b6270' : ch.color;
+          label.appendChild(dot);
+        }
+        const nameText = makeEl('span', 'app-ch-label-text', `#${ch.name}`);
+        if (state.channelIndicator === 'name' && !ch.muted) {
+          nameBtn.style.setProperty('--ch-color', ch.color);
+        }
+        label.appendChild(nameText);
+        nameBtn.appendChild(label);
+        const chCount = totalChannelUnreads(ch);
+        if (chCount > 0) nameBtn.appendChild(makeEl('span', 'app-badge', String(chCount)));
+        nameBtn.addEventListener('click', () => setActive({ kind: 'channel', channel: ch.id }));
+        row.appendChild(nameBtn);
+        els.channels.appendChild(row);
 
         if (isCollapsed) continue;
         for (const t of matchingTopics) {
@@ -828,9 +994,12 @@
       }
 
       els.browse.classList.toggle('is-active', state.active.kind === 'browse');
+      if (els.settingsBtn) els.settingsBtn.classList.toggle('is-active', state.active.kind === 'settings');
+      if (els.mcpBtn) els.mcpBtn.classList.toggle('is-active', state.active.kind === 'mcp');
 
       while (els.people.firstChild) els.people.removeChild(els.people.firstChild);
       for (const dm of state.dms) {
+        if (dm.archived) continue;
         const isActive = state.active.kind === 'dm' && state.active.id === dm.id;
         const btn = makeEl('button', `app-row${isActive ? ' is-active' : ''}`);
         btn.type = 'button';
@@ -838,9 +1007,15 @@
         label.appendChild(makeEl('span', `app-dot app-dot--${dm.status}`));
         label.appendChild(document.createTextNode(dm.name));
         btn.appendChild(label);
-        if (dm.unread > 0) btn.appendChild(makeEl('span', 'app-badge', String(dm.unread)));
+        if (dm.unread > 0 && !dm.muted) btn.appendChild(makeEl('span', 'app-badge', String(dm.unread)));
         btn.addEventListener('click', () => setActive({ kind: 'dm', id: dm.id }));
         els.people.appendChild(btn);
+      }
+
+      if (els.statusDot && els.statusText) {
+        els.statusDot.className = `app-dot app-dot--${state.availability}`;
+        const custom = [state.statusEmoji, state.statusText].filter(Boolean).join(' ').trim();
+        els.statusText.textContent = custom || (state.availability === 'online' ? 'Online' : 'Invisible');
       }
     };
 
@@ -917,11 +1092,292 @@
       return wrap;
     };
 
+    const renderCompactRows = (rows) => {
+      const list = makeEl('div', 'app-compact-list');
+      for (const r of rows) {
+        const btn = makeEl('button', 'app-compact-row');
+        btn.type = 'button';
+        btn.appendChild(makeEl('span', 'app-compact-row__name', r.name));
+        btn.appendChild(makeEl('span', 'app-compact-row__preview', r.preview));
+        btn.appendChild(makeEl('span', 'app-compact-row__time', r.time));
+        if (r.unread > 0) btn.appendChild(makeEl('span', 'app-badge app-badge--accent', String(r.unread)));
+        else btn.appendChild(makeEl('span', '', ''));
+        btn.addEventListener('click', r.open);
+        list.appendChild(btn);
+      }
+      return list;
+    };
+
+    const renderSettings = () => {
+      els.title.textContent = 'Settings';
+      const wrap = makeEl('div', 'app-settings');
+      const nav = makeEl('div', 'app-settings__nav');
+      for (const tab of [
+        { id: 'account', label: 'Account' },
+        { id: 'appearance', label: 'Appearance' },
+      ]) {
+        const btn = makeEl('button', `app-row${state.settingsTab === tab.id ? ' is-active' : ''}`, tab.label);
+        btn.type = 'button';
+        btn.dataset.focusKey = `settings-tab:${tab.id}`;
+        btn.setAttribute('aria-pressed', String(state.settingsTab === tab.id));
+        btn.addEventListener('click', () => {
+          state.settingsTab = tab.id;
+          render(btn.dataset.focusKey);
+        });
+        nav.appendChild(btn);
+      }
+      wrap.appendChild(nav);
+
+      const pane = makeEl('div', 'app-settings__pane');
+      if (state.settingsTab === 'account') {
+        const profile = makeEl('div', 'app-profile-row');
+        const avatar = makeEl('span', 'app-avatar app-avatar--lg', 'AL');
+        avatar.style.background = '#a78bfa';
+        profile.appendChild(avatar);
+        const meta = makeEl('div', '');
+        meta.appendChild(makeEl('div', 'app-card__title', 'Ada Lovelace'));
+        meta.appendChild(makeEl('p', 'app-card__desc', 'ada@piluz.example'));
+        profile.appendChild(meta);
+        pane.appendChild(profile);
+
+        const availField = makeEl('div', 'app-field');
+        availField.appendChild(makeEl('span', 'app-field__label', 'Availability'));
+        const availPills = makeEl('div', 'app-pills');
+        for (const opt of [
+          { id: 'online', label: 'Online' },
+          { id: 'invisible', label: 'Invisible' },
+        ]) {
+          const active = state.availability === opt.id;
+          const btn = makeEl('button', `btn btn--quiet btn--sm${active ? ' is-selected' : ''}`, opt.label);
+          btn.type = 'button';
+          btn.dataset.focusKey = `avail:${opt.id}`;
+          btn.setAttribute('aria-pressed', String(active));
+          btn.addEventListener('click', () => {
+            state.availability = opt.id;
+            render(btn.dataset.focusKey);
+          });
+          availPills.appendChild(btn);
+        }
+        availField.appendChild(availPills);
+        pane.appendChild(availField);
+
+        const statusField = makeEl('div', 'app-field');
+        statusField.appendChild(makeEl('span', 'app-field__label', 'Status'));
+        const statusInput = makeEl('input', 'app-composer__input');
+        statusInput.type = 'text';
+        statusInput.placeholder = 'What is your status?';
+        statusInput.value = state.statusText;
+        statusInput.setAttribute('aria-label', 'Custom status');
+        statusInput.addEventListener('input', () => {
+          state.statusText = statusInput.value;
+          renderSidebar();
+        });
+        statusField.appendChild(statusInput);
+
+        const presetRow = makeEl('div', 'app-pills');
+        for (const preset of STATUS_PRESETS) {
+          const active = state.statusEmoji === preset.emoji && state.statusText === preset.text;
+          const btn = makeEl('button', `btn btn--quiet btn--sm${active ? ' is-selected' : ''}`, `${preset.emoji} ${preset.text}`);
+          btn.type = 'button';
+          btn.dataset.focusKey = `status:${preset.text}`;
+          btn.setAttribute('aria-pressed', String(active));
+          btn.addEventListener('click', () => {
+            state.statusEmoji = preset.emoji;
+            state.statusText = preset.text;
+            render(btn.dataset.focusKey);
+          });
+          presetRow.appendChild(btn);
+        }
+        const clearBtn = makeEl('button', 'btn btn--quiet btn--sm', 'Clear');
+        clearBtn.type = 'button';
+        clearBtn.dataset.focusKey = 'status:clear';
+        clearBtn.addEventListener('click', () => {
+          state.statusEmoji = '';
+          state.statusText = '';
+          render(clearBtn.dataset.focusKey);
+        });
+        presetRow.appendChild(clearBtn);
+        statusField.appendChild(presetRow);
+        pane.appendChild(statusField);
+      } else {
+        const modeField = makeEl('div', 'app-field');
+        modeField.appendChild(makeEl('span', 'app-field__label', 'Mode'));
+        const modePills = makeEl('div', 'app-pills');
+        for (const opt of [
+          { id: 'system', label: 'System' },
+          { id: 'light', label: 'Light' },
+          { id: 'dark', label: 'Dark' },
+        ]) {
+          const active = state.mode === opt.id;
+          const btn = makeEl('button', `btn btn--quiet btn--sm${active ? ' is-selected' : ''}`, opt.label);
+          btn.type = 'button';
+          btn.dataset.focusKey = `mode:${opt.id}`;
+          btn.setAttribute('aria-pressed', String(active));
+          btn.addEventListener('click', () => {
+            state.mode = opt.id;
+            render(btn.dataset.focusKey);
+          });
+          modePills.appendChild(btn);
+        }
+        modeField.appendChild(modePills);
+        pane.appendChild(modeField);
+
+        const themeField = makeEl('div', 'app-field');
+        themeField.appendChild(makeEl('span', 'app-field__label', 'Theme'));
+        const grid = makeEl('div', 'app-theme-grid');
+        for (const theme of THEMES) {
+          const active = state.theme === theme.id;
+          const card = makeEl('button', `app-theme-card${active ? ' is-selected' : ''}`);
+          card.type = 'button';
+          card.dataset.focusKey = `theme:${theme.id}`;
+          card.setAttribute('aria-pressed', String(active));
+          card.appendChild(makeEl('span', '', theme.label));
+          const dot = makeEl('span', 'app-theme-dot');
+          dot.style.background = theme.color;
+          card.appendChild(dot);
+          card.addEventListener('click', () => {
+            state.theme = theme.id;
+            render(card.dataset.focusKey);
+          });
+          grid.appendChild(card);
+        }
+        themeField.appendChild(grid);
+        pane.appendChild(themeField);
+
+        const bgField = makeEl('div', 'app-field');
+        bgField.appendChild(makeEl('span', 'app-field__label', 'Background'));
+        const bgPills = makeEl('div', 'app-pills');
+        for (const opt of [
+          { id: 'none', label: 'None' },
+          { id: 'dots', label: 'Dots' },
+          { id: 'grid', label: 'Grid' },
+          { id: 'mesh', label: 'Mesh' },
+        ]) {
+          const active = state.background === opt.id;
+          const btn = makeEl('button', `btn btn--quiet btn--sm${active ? ' is-selected' : ''}`, opt.label);
+          btn.type = 'button';
+          btn.dataset.focusKey = `bg:${opt.id}`;
+          btn.setAttribute('aria-pressed', String(active));
+          btn.addEventListener('click', () => {
+            state.background = opt.id;
+            render(btn.dataset.focusKey);
+          });
+          bgPills.appendChild(btn);
+        }
+        bgField.appendChild(bgPills);
+        pane.appendChild(bgField);
+
+        const indField = makeEl('div', 'app-field');
+        indField.appendChild(makeEl('span', 'app-field__label', 'Channel indicator'));
+        const indPills = makeEl('div', 'app-pills');
+        for (const opt of [
+          { id: 'dot', label: 'Color dot' },
+          { id: 'name', label: 'Colored channel name' },
+        ]) {
+          const active = state.channelIndicator === opt.id;
+          const btn = makeEl('button', `btn btn--quiet btn--sm${active ? ' is-selected' : ''}`, opt.label);
+          btn.type = 'button';
+          btn.dataset.focusKey = `ind:${opt.id}`;
+          btn.setAttribute('aria-pressed', String(active));
+          btn.addEventListener('click', () => {
+            state.channelIndicator = opt.id;
+            render(btn.dataset.focusKey);
+          });
+          indPills.appendChild(btn);
+        }
+        indField.appendChild(indPills);
+        pane.appendChild(indField);
+
+        const sizeField = makeEl('div', 'app-field');
+        sizeField.appendChild(makeEl('span', 'app-field__label', `Sidebar heading size (${state.sectionFontSize} px)`));
+        const slider = makeEl('input', 'app-range');
+        slider.type = 'range';
+        slider.min = '11';
+        slider.max = '20';
+        slider.step = '1';
+        slider.value = String(state.sectionFontSize);
+        slider.setAttribute('aria-label', 'Sidebar heading size');
+        slider.addEventListener('input', () => {
+          state.sectionFontSize = Number(slider.value);
+          applyAppearance();
+          sizeField.firstChild.textContent = `Sidebar heading size (${state.sectionFontSize} px)`;
+        });
+        sizeField.appendChild(slider);
+        pane.appendChild(sizeField);
+      }
+
+      wrap.appendChild(pane);
+      els.body.appendChild(wrap);
+    };
+
+    const renderMcp = () => {
+      els.title.textContent = 'MCP connections';
+      const pane = makeEl('div', 'app-settings__pane');
+      const agentsLabel = makeEl('span', 'app-field__label', 'Connected MCP agents');
+      pane.appendChild(agentsLabel);
+      const list = makeEl('div', 'app-list');
+      for (const agent of [
+        { name: 'Claude Code', version: 'v2.1.4', detail: 'Connected 10:46 AM (14m), Last tool: save_draft' },
+        { name: 'Codex', version: 'v0.19.0', detail: 'Connected 10:56 AM (4m), Last tool: find_conversations' },
+      ]) {
+        const card = makeEl('div', 'app-card');
+        const main = makeEl('div', 'app-card__main');
+        const title = makeEl('div', 'app-card__title');
+        title.appendChild(makeEl('span', 'app-dot app-dot--online'));
+        title.appendChild(document.createTextNode(`${agent.name} `));
+        title.appendChild(makeEl('span', 'app-msg__time', agent.version));
+        main.appendChild(title);
+        main.appendChild(makeEl('p', 'app-card__desc', agent.detail));
+        card.appendChild(main);
+        list.appendChild(card);
+      }
+      pane.appendChild(list);
+
+      const setupField = makeEl('div', 'app-field');
+      setupField.appendChild(makeEl('span', 'app-field__label', 'Add Piluz to an AI agent'));
+      const pills = makeEl('div', 'app-pills');
+      for (const client of MCP_CLIENTS) {
+        const active = state.mcpClient === client.id;
+        const btn = makeEl('button', `btn btn--quiet btn--sm${active ? ' is-selected' : ''}`, client.label);
+        btn.type = 'button';
+        btn.dataset.focusKey = `mcp:${client.id}`;
+        btn.setAttribute('aria-pressed', String(active));
+        btn.addEventListener('click', () => {
+          state.mcpClient = client.id;
+          render(btn.dataset.focusKey);
+        });
+        pills.appendChild(btn);
+      }
+      setupField.appendChild(pills);
+
+      const selected = MCP_CLIENTS.find((c) => c.id === state.mcpClient) || MCP_CLIENTS[0];
+      setupField.appendChild(makeEl('p', 'app-card__desc', selected.hint));
+      const cmdBox = makeEl('div', 'app-mcp-cmd');
+      cmdBox.appendChild(makeEl('pre', '', selected.cmd));
+      const copyBtn = makeEl('button', 'btn btn--quiet btn--sm', 'Copy');
+      copyBtn.type = 'button';
+      copyBtn.addEventListener('click', async () => {
+        try {
+          await navigator.clipboard.writeText(selected.cmd);
+          copyBtn.textContent = 'Copied';
+        } catch {
+          copyBtn.textContent = 'Select';
+        }
+        setTimeout(() => { copyBtn.textContent = 'Copy'; }, 1600);
+      });
+      cmdBox.appendChild(copyBtn);
+      setupField.appendChild(cmdBox);
+      pane.appendChild(setupField);
+      els.body.appendChild(pane);
+    };
+
     const renderBody = () => {
       while (els.body.firstChild) els.body.removeChild(els.body.firstChild);
       els.composer.hidden = true;
       els.markRead.hidden = true;
       els.muteTopic.hidden = true;
+      if (els.compact) els.compact.hidden = true;
+      if (els.inboxFilter) els.inboxFilter.hidden = true;
       els.subtitle.textContent = '';
 
       const { active } = state;
@@ -941,36 +1397,125 @@
         return;
       }
 
+      if (active.kind === 'channel') {
+        const ch = state.channels.find((c) => c.id === active.channel);
+        if (!ch) return;
+        els.title.textContent = `#${ch.name}`;
+        els.subtitle.textContent = `${ch.topics.length} topics`;
+        if (els.compact) {
+          els.compact.hidden = false;
+          els.compact.classList.toggle('is-selected', state.compact);
+        }
+        if (state.compact) {
+          els.body.appendChild(renderCompactRows(ch.topics.map((t) => {
+            const first = t.messages[0];
+            return {
+              name: t.name,
+              preview: first ? `${first.author}: ${first.body}` : '',
+              time: t.time || '',
+              unread: ch.muted || t.muted ? 0 : t.unread,
+              open: () => setActive({ kind: 'topic', channel: ch.id, topic: t.name }),
+            };
+          })));
+        } else {
+          const list = makeEl('div', 'app-list');
+          for (const t of ch.topics) {
+            const first = t.messages[0];
+            const card = makeEl('button', 'app-card app-card--clickable');
+            card.type = 'button';
+            const main = makeEl('div', 'app-card__main');
+            const title = makeEl('div', 'app-card__title', t.name);
+            if (t.unread > 0 && !ch.muted && !t.muted) title.appendChild(makeEl('span', 'app-badge app-badge--accent', String(t.unread)));
+            main.appendChild(title);
+            main.appendChild(makeEl('p', 'app-card__desc', first ? `${first.author}: ${first.body}` : ''));
+            card.appendChild(main);
+            card.addEventListener('click', () => setActive({ kind: 'topic', channel: ch.id, topic: t.name }));
+            list.appendChild(card);
+          }
+          els.body.appendChild(list);
+        }
+        return;
+      }
+
       if (active.kind === 'dm') {
         const dm = state.dms.find((d) => d.id === active.id);
         if (!dm) return;
         els.title.textContent = dm.name;
         els.subtitle.textContent = dm.status === 'online' ? 'Online' : dm.status === 'idle' ? 'Idle' : '';
-        dm.messages.forEach((m) => els.body.appendChild(renderMessage(m)));
+        dm.messages.forEach((m) => {
+          els.body.appendChild(renderMessage(m));
+          if (dm.newAfterId && m.id === dm.newAfterId) {
+            els.body.appendChild(makeEl('div', 'app-new-divider', 'New messages'));
+          }
+        });
         els.composer.hidden = false;
         els.input.placeholder = `Message ${dm.name}`;
         return;
       }
 
       if (active.kind === 'inbox') {
-        els.title.textContent = 'Inbox';
-        const list = makeEl('div', 'app-list');
-        for (const dm of state.dms) {
-          const last = dm.messages[dm.messages.length - 1];
-          const card = makeEl('button', 'app-card app-card--clickable');
-          card.type = 'button';
-          const avatar = makeEl('span', 'app-avatar', dm.initials);
-          avatar.style.background = dm.color;
-          card.appendChild(avatar);
-          const main = makeEl('div', 'app-card__main');
-          main.appendChild(makeEl('div', 'app-card__title', dm.name));
-          main.appendChild(makeEl('p', 'app-card__desc', last ? last.body : ''));
-          card.appendChild(main);
-          if (dm.unread > 0) card.appendChild(makeEl('span', 'app-badge app-badge--accent', String(dm.unread)));
-          card.addEventListener('click', () => setActive({ kind: 'dm', id: dm.id }));
-          list.appendChild(card);
+        els.title.textContent = state.inboxArchived ? 'Inbox (Archived)' : 'Inbox';
+        if (els.inboxFilter) {
+          els.inboxFilter.hidden = false;
+          els.inboxFilter.textContent = state.inboxArchived ? 'Archived' : 'All';
+          els.inboxFilter.classList.toggle('is-selected', state.inboxArchived);
         }
-        els.body.appendChild(list);
+        const dms = state.dms
+          .filter((d) => Boolean(d.archived) === state.inboxArchived)
+          .sort((a, b) => Number(b.pinned) - Number(a.pinned));
+        if (dms.length === 0) {
+          els.body.appendChild(makeEl('div', 'app-empty', state.inboxArchived ? 'No archived direct messages.' : 'No direct messages yet.'));
+        } else {
+          const list = makeEl('div', 'app-list');
+          for (const dm of dms) {
+            const last = dm.messages[dm.messages.length - 1];
+            const card = makeEl('div', 'app-card');
+            const avatar = makeEl('span', 'app-avatar', dm.initials);
+            avatar.style.background = dm.color;
+            card.appendChild(avatar);
+            const main = makeEl('div', 'app-card__main');
+            const title = makeEl('div', 'app-card__title', `${dm.pinned ? '📌 ' : ''}${dm.name}`);
+            if (dm.unread > 0 && !dm.muted) title.appendChild(makeEl('span', 'app-badge app-badge--accent', String(dm.unread)));
+            main.appendChild(title);
+            main.appendChild(makeEl('p', 'app-card__desc', last ? last.body : ''));
+            card.appendChild(main);
+            const actions = makeEl('div', 'app-card__actions');
+            const openBtn = makeEl('button', 'btn btn--quiet btn--sm', 'Open');
+            openBtn.type = 'button';
+            openBtn.addEventListener('click', () => setActive({ kind: 'dm', id: dm.id }));
+            const pinBtn = makeEl('button', 'btn btn--quiet btn--sm', dm.pinned ? 'Unpin' : 'Pin');
+            pinBtn.type = 'button';
+            pinBtn.dataset.focusKey = `dm-pin:${dm.id}`;
+            pinBtn.setAttribute('aria-pressed', String(Boolean(dm.pinned)));
+            pinBtn.addEventListener('click', () => { dm.pinned = !dm.pinned; render(pinBtn.dataset.focusKey); });
+            const archBtn = makeEl('button', 'btn btn--quiet btn--sm', dm.archived ? 'Restore' : 'Archive');
+            archBtn.type = 'button';
+            archBtn.dataset.focusKey = `dm-arch:${dm.id}`;
+            archBtn.addEventListener('click', () => { dm.archived = !dm.archived; render(archBtn.dataset.focusKey); });
+            actions.appendChild(openBtn);
+            actions.appendChild(pinBtn);
+            actions.appendChild(archBtn);
+            card.appendChild(actions);
+            list.appendChild(card);
+          }
+          els.body.appendChild(list);
+        }
+        if (!state.inboxArchived) {
+          els.body.appendChild(makeEl('div', 'app-subhead', 'Suggested'));
+          const slist = makeEl('div', 'app-list');
+          for (const person of state.suggested) {
+            const card = makeEl('div', 'app-card');
+            const avatar = makeEl('span', 'app-avatar', person.initials);
+            avatar.style.background = person.color;
+            card.appendChild(avatar);
+            const main = makeEl('div', 'app-card__main');
+            main.appendChild(makeEl('div', 'app-card__title', person.name));
+            main.appendChild(makeEl('p', 'app-card__desc', 'Online'));
+            card.appendChild(main);
+            slist.appendChild(card);
+          }
+          els.body.appendChild(slist);
+        }
         return;
       }
 
@@ -992,7 +1537,7 @@
           }
         }
         for (const dm of state.dms) {
-          if (dm.unread > 0) {
+          if (!dm.muted && !dm.archived && dm.unread > 0) {
             entries.push({
               title: dm.name,
               preview: dm.messages[dm.messages.length - 1]?.body || '',
@@ -1039,21 +1584,47 @@
           const card = makeEl('div', 'app-card');
           const main = makeEl('div', 'app-card__main');
           const title = makeEl('div', 'app-card__title');
-          const dot = makeEl('span', 'app-dot');
-          dot.style.background = ch.color;
-          title.appendChild(dot);
+          if (ch.emoji) {
+            title.appendChild(makeEl('span', 'app-ch-emoji', ch.emoji));
+          } else {
+            const dot = makeEl('span', 'app-dot');
+            dot.style.background = ch.color;
+            title.appendChild(dot);
+          }
           title.appendChild(document.createTextNode(`#${ch.name}${ch.private ? ' (private)' : ''}`));
           main.appendChild(title);
           main.appendChild(makeEl('p', 'app-card__desc', ch.desc));
           card.appendChild(main);
           const actions = makeEl('div', 'app-card__actions');
           if (ch.joined) {
+            const swatches = makeEl('span', 'app-swatches');
+            for (const c of CHANNEL_COLORS) {
+              const sw = makeEl('button', `app-swatch${ch.color === c ? ' is-selected' : ''}`);
+              sw.type = 'button';
+              sw.style.background = c;
+              sw.dataset.focusKey = `ch-color:${ch.id}:${c}`;
+              sw.setAttribute('aria-pressed', String(ch.color === c));
+              sw.setAttribute('aria-label', `Set #${ch.name} color to ${c}`);
+              sw.addEventListener('click', () => { ch.color = c; render(sw.dataset.focusKey); });
+              swatches.appendChild(sw);
+            }
+            actions.appendChild(swatches);
+            const emojiBtn = makeEl('button', 'btn btn--quiet btn--sm', ch.emoji ? ch.emoji : 'Emoji');
+            emojiBtn.type = 'button';
+            emojiBtn.dataset.focusKey = `ch-emoji:${ch.id}`;
+            emojiBtn.title = 'Cycle channel emoji';
+            emojiBtn.addEventListener('click', () => {
+              const next = (CHANNEL_EMOJIS.indexOf(ch.emoji) + 1) % CHANNEL_EMOJIS.length;
+              ch.emoji = CHANNEL_EMOJIS[next];
+              render(emojiBtn.dataset.focusKey);
+            });
             const muteBtn = makeEl('button', 'btn btn--quiet btn--sm', ch.muted ? 'Unmute' : 'Mute');
             muteBtn.type = 'button';
             muteBtn.addEventListener('click', () => { ch.muted = !ch.muted; render(); });
             const leaveBtn = makeEl('button', 'btn btn--quiet btn--sm', 'Leave');
             leaveBtn.type = 'button';
             leaveBtn.addEventListener('click', () => { ch.joined = false; render(); });
+            actions.appendChild(emojiBtn);
             actions.appendChild(muteBtn);
             actions.appendChild(leaveBtn);
           } else {
@@ -1071,11 +1642,35 @@
 
       if (active.kind === 'feed') {
         els.title.textContent = 'Combined Feed';
-        for (const ch of state.channels) {
-          if (!ch.joined) continue;
-          for (const t of ch.topics) {
-            const last = t.messages[t.messages.length - 1];
-            if (last) els.body.appendChild(renderMessage({ ...last, author: `${last.author} · #${ch.name} > ${t.name}` }));
+        if (els.compact) {
+          els.compact.hidden = false;
+          els.compact.classList.toggle('is-selected', state.compact);
+        }
+        if (state.compact) {
+          const rows = [];
+          for (const ch of state.channels) {
+            if (!ch.joined) continue;
+            for (const t of ch.topics) {
+              const last = t.messages[t.messages.length - 1];
+              if (last) {
+                rows.push({
+                  name: `#${ch.name} > ${t.name}`,
+                  preview: `${last.author}: ${last.body}`,
+                  time: last.time,
+                  unread: ch.muted || t.muted ? 0 : t.unread,
+                  open: () => setActive({ kind: 'topic', channel: ch.id, topic: t.name }),
+                });
+              }
+            }
+          }
+          els.body.appendChild(renderCompactRows(rows));
+        } else {
+          for (const ch of state.channels) {
+            if (!ch.joined) continue;
+            for (const t of ch.topics) {
+              const last = t.messages[t.messages.length - 1];
+              if (last) els.body.appendChild(renderMessage({ ...last, author: `${last.author} · #${ch.name} > ${t.name}` }));
+            }
           }
         }
         return;
@@ -1097,12 +1692,28 @@
         const dmMsg = iago && iago.messages[iago.messages.length - 1];
         if (mathMsg) els.body.appendChild(renderMessage(mathMsg));
         if (dmMsg) els.body.appendChild(renderMessage(dmMsg));
+        return;
+      }
+
+      if (active.kind === 'settings') {
+        renderSettings();
+        return;
+      }
+
+      if (active.kind === 'mcp') {
+        renderMcp();
       }
     };
 
-    const render = () => {
+    const render = (focusKey) => {
+      applyAppearance();
       renderSidebar();
       renderBody();
+      if (focusKey) {
+        const target = [...demoRoot.querySelectorAll('[data-focus-key]')]
+          .find((el) => el.dataset.focusKey === focusKey);
+        if (target) target.focus();
+      }
     };
 
     els.filter.addEventListener('input', () => {
@@ -1125,7 +1736,38 @@
       });
     }
 
+    if (els.collapseAll) {
+      els.collapseAll.addEventListener('click', () => {
+        const joined = state.channels.filter((c) => c.joined);
+        const shouldExpand = joined.every((c) => c.collapsed);
+        joined.forEach((c) => { c.collapsed = !shouldExpand; });
+        renderSidebar();
+      });
+    }
+
     els.browse.addEventListener('click', () => setActive({ kind: 'browse' }));
+    if (els.settingsBtn) els.settingsBtn.addEventListener('click', () => setActive({ kind: 'settings' }));
+    if (els.statusRow) {
+      els.statusRow.addEventListener('click', () => {
+        state.settingsTab = 'account';
+        setActive({ kind: 'settings' });
+      });
+    }
+    if (els.mcpBtn) els.mcpBtn.addEventListener('click', () => setActive({ kind: 'mcp' }));
+
+    if (els.compact) {
+      els.compact.addEventListener('click', () => {
+        state.compact = !state.compact;
+        renderBody();
+      });
+    }
+
+    if (els.inboxFilter) {
+      els.inboxFilter.addEventListener('click', () => {
+        state.inboxArchived = !state.inboxArchived;
+        renderBody();
+      });
+    }
 
     els.markRead.addEventListener('click', () => {
       for (const ch of state.channels) {
@@ -1145,10 +1787,32 @@
       }
     });
 
+    if (els.bannerClose) {
+      els.bannerClose.addEventListener('click', () => setBanner(''));
+    }
+
+    if (els.scheduleBtn && els.scheduleMenu) {
+      els.scheduleBtn.addEventListener('click', () => setScheduleOpen(!state.scheduleOpen));
+      els.scheduleMenu.querySelectorAll('[data-demo-schedule]').forEach((btn) => {
+        btn.addEventListener('click', () => {
+          const when = btn.dataset.demoSchedule;
+          const draft = els.input.value.trim();
+          setScheduleOpen(false);
+          if (!draft) {
+            els.input.focus();
+            return;
+          }
+          els.input.value = '';
+          setBanner(`Scheduled "${draft}" to send ${when}.`);
+        });
+      });
+    }
+
     els.composer.addEventListener('submit', (e) => {
       e.preventDefault();
       const text = els.input.value.trim();
       if (!text) return;
+      setScheduleOpen(false);
       const now = new Date().toLocaleTimeString([], { hour: 'numeric', minute: '2-digit' });
       const msg = {
         id: state.nextMsgId++,
@@ -1178,6 +1842,8 @@
         els.filter.hidden = true;
         if (els.filterToggle) els.filterToggle.setAttribute('aria-expanded', 'false');
         els.input.value = '';
+        setBanner('');
+        setScheduleOpen(false);
         render();
       });
     }
@@ -1190,11 +1856,21 @@
     });
 
     demoRoot.addEventListener('keydown', (e) => {
-      if (e.key === 'Escape' && demoRoot.classList.contains('is-sidebar-open')) {
-        demoRoot.classList.remove('is-sidebar-open');
-        syncSidebarAria(false);
+      if (e.key === 'Escape') {
+        if (state.scheduleOpen) {
+          setScheduleOpen(false);
+        } else if (demoRoot.classList.contains('is-sidebar-open')) {
+          demoRoot.classList.remove('is-sidebar-open');
+          syncSidebarAria(false);
+        }
       }
     });
+
+    if (systemLight && typeof systemLight.addEventListener === 'function') {
+      systemLight.addEventListener('change', () => {
+        if (state.mode === 'system') applyAppearance();
+      });
+    }
 
     render();
   }
