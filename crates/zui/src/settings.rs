@@ -25,7 +25,9 @@ use crate::settings_resize::{DIALOG_MAX_HEIGHT_FRACTION, resize_handles};
 use crate::shortcuts::{handle_global_chord, layer_key, settings_chord};
 use crate::state::{
     FONT_SIZE_DEFAULT, FONT_SIZE_MAX, FONT_SIZE_MIN, FONT_SIZE_STEP, HasViewState, PiluzViewState,
-    UpdateCheck, UpdateFrequency, UpdateMode, UrlSchemeAction, UserPreferences,
+    SIDEBAR_SECTION_FONT_SIZE_DEFAULT, SIDEBAR_SECTION_FONT_SIZE_MAX,
+    SIDEBAR_SECTION_FONT_SIZE_MIN, SIDEBAR_SECTION_FONT_SIZE_STEP, UpdateCheck, UpdateFrequency,
+    UpdateMode, UrlSchemeAction, UserPreferences,
 };
 use crate::theme::{self, BODY, Palette, SECTION, SMALL};
 use crate::view::{
@@ -49,6 +51,8 @@ pub enum SettingsChange {
     CompactTopicNameWidth(Option<u16>),
     /// The UI font size as a percentage, or `None` for 100%.
     FontSize(Option<u16>),
+    /// The sidebar section heading font size in points, or `None` for 13 pt.
+    SidebarSectionFontSize(Option<u16>),
     /// The chosen system font family name, or `None` for the default font.
     FontFamily(Option<String>),
     EditEnterAddsLine(bool),
@@ -79,6 +83,7 @@ impl SettingsChange {
             Self::DmListWidth(width) => prefs.dm_list_width = *width,
             Self::CompactTopicNameWidth(width) => prefs.compact_topic_name_width = *width,
             Self::FontSize(pct) => prefs.font_size_percent = *pct,
+            Self::SidebarSectionFontSize(size) => prefs.sidebar_section_font_size = *size,
             Self::FontFamily(family) => prefs.font_family.clone_from(family),
             Self::EditEnterAddsLine(adds_line) => prefs.edit_enter_adds_line = *adds_line,
             Self::ThemeMode(mode) => prefs.theme_mode = *mode,
@@ -242,6 +247,14 @@ impl PiluzViewState {
             return;
         }
         self.queue_setting(SettingsChange::FontSize(choice));
+    }
+
+    pub(crate) fn choose_sidebar_section_font_size(&mut self, size: u16) {
+        let choice = UserPreferences::normalized_sidebar_section_font_size(size);
+        if choice == self.shared.prefs.sidebar_section_font_size {
+            return;
+        }
+        self.queue_setting(SettingsChange::SidebarSectionFontSize(choice));
     }
 
     fn choose_font_family(&mut self, family: Option<String>, tx: &mut Tx) {
@@ -980,6 +993,9 @@ const FONT_FAMILY: &str = "font-family";
 /// Preset font size percentages shown as quick choices.
 const FONT_SIZE_PRESETS: [u16; 4] = [85, 100, 115, 130];
 
+/// Preset sidebar section heading sizes (in points) shown as quick choices.
+const SIDEBAR_SECTION_FONT_SIZE_PRESETS: [u16; 4] = [11, 13, 15, 17];
+
 /// Proportional font families installed on the system, sorted by Rune.
 fn system_font_families() -> Vec<String> {
     rune::text::installed_families()
@@ -1662,6 +1678,97 @@ fn font_size_section<S: HasViewState>(p: &Palette, v: &PiluzViewState) -> El {
     )
 }
 
+fn sidebar_section_font_size_section<S: HasViewState>(p: &Palette, v: &PiluzViewState) -> El {
+    let tr = v.tr();
+    let current = v.sidebar_section_font_size();
+    let label = t!(tr, "settings.sidebar_section_font_size");
+    let dec_disabled = current <= SIDEBAR_SECTION_FONT_SIZE_MIN;
+    let inc_disabled = current >= SIDEBAR_SECTION_FONT_SIZE_MAX;
+    let stepper = row()
+        .key("sidebar-section-font-size-stepper")
+        .gap(6.0)
+        .center_y()
+        .child(
+            small_button(p, "sidebar-section-font-size-dec", "−", label, false)
+                .disabled(dec_disabled)
+                .on_press(move |s: &mut S| {
+                    s.view_state_mut().choose_sidebar_section_font_size(
+                        current.saturating_sub(SIDEBAR_SECTION_FONT_SIZE_STEP),
+                    );
+                }),
+        )
+        .child(
+            text(format!("{current} pt"))
+                .key("sidebar-section-font-size-value")
+                .font(BODY)
+                .color(p.text)
+                .min_w(44.0)
+                .align(Align::Center),
+        )
+        .child(
+            small_button(p, "sidebar-section-font-size-inc", "+", label, false)
+                .disabled(inc_disabled)
+                .on_press(move |s: &mut S| {
+                    s.view_state_mut().choose_sidebar_section_font_size(
+                        current.saturating_add(SIDEBAR_SECTION_FONT_SIZE_STEP),
+                    );
+                }),
+        );
+    let presets = choices("sidebar-section-font-size-presets", label).children(
+        SIDEBAR_SECTION_FONT_SIZE_PRESETS.map(|size| {
+            let on = current == size;
+            let name = if size == SIDEBAR_SECTION_FONT_SIZE_DEFAULT {
+                t!(tr, "settings.font_size_default").to_owned()
+            } else {
+                format!("{size} pt")
+            };
+            el().key(format!("sidebar-section-font-size-{size}"))
+                .role("radio")
+                .label(name.clone())
+                .checked(on)
+                .h(26.0)
+                .max_w_full()
+                .px(10.0)
+                .radius(13.0)
+                .center()
+                .fill(if on { p.accent.alpha(0.2) } else { p.raised })
+                .hover(p.hairline)
+                .on_press(move |s: &mut S| {
+                    s.view_state_mut().choose_sidebar_section_font_size(size);
+                })
+                .child(
+                    text(name)
+                        .key("name")
+                        .font(SMALL)
+                        .color(p.text)
+                        .min_w(0.0)
+                        .max_w_full()
+                        .truncate()
+                        .a11y_hidden(),
+                )
+        }),
+    );
+    section(p, "settings-sidebar-section-font-size", label)
+        .child(
+            row()
+                .key("sidebar-section-font-size-row")
+                .w_full()
+                .flex_wrap()
+                .gap(10.0)
+                .center_y()
+                .child(stepper)
+                .child(presets),
+        )
+        .child(
+            text(t!(tr, "settings.sidebar_section_font_size_hint"))
+                .key("sidebar-section-font-size-hint")
+                .font(SMALL)
+                .color(p.text_faint)
+                .w_full()
+                .wrap(),
+        )
+}
+
 fn font_family_section<S: HasViewState>(p: &Palette, v: &PiluzViewState) -> El {
     let tr = v.tr();
     let label = t!(tr, "settings.font_family");
@@ -1850,6 +1957,7 @@ pub(crate) fn settings_dialog<S: HasViewState>(
             theme_preset_section::<S>(p, v),
             background_section::<S>(p, v),
             font_size_section::<S>(p, v),
+            sidebar_section_font_size_section::<S>(p, v),
             font_family_section::<S>(p, v),
             topic_list_section::<S>(p, v),
         ],

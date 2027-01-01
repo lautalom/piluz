@@ -133,6 +133,12 @@ struct RawAppSettings {
     font_size_percent: Option<u16>,
     #[serde(
         default,
+        deserialize_with = "sidebar_section_font_size_or_default",
+        skip_serializing_if = "Option::is_none"
+    )]
+    sidebar_section_font_size: Option<u16>,
+    #[serde(
+        default,
         deserialize_with = "font_family_or_default",
         skip_serializing_if = "Option::is_none"
     )]
@@ -207,6 +213,7 @@ impl Serialize for AppSettings {
             sidebar_width: self.prefs.sidebar_width,
             dm_list_width: self.prefs.dm_list_width,
             font_size_percent: self.prefs.font_size_percent,
+            sidebar_section_font_size: self.prefs.sidebar_section_font_size,
             font_family: self.prefs.font_family.clone(),
             edit_enter_adds_line: self.prefs.edit_enter_adds_line,
             theme_mode: self.prefs.theme_mode,
@@ -235,6 +242,7 @@ impl<'de> Deserialize<'de> for AppSettings {
                 sidebar_width: raw.sidebar_width,
                 dm_list_width: raw.dm_list_width,
                 font_size_percent: raw.font_size_percent,
+                sidebar_section_font_size: raw.sidebar_section_font_size,
                 font_family: raw.font_family,
                 edit_enter_adds_line: raw.edit_enter_adds_line,
                 theme_mode: raw.theme_mode,
@@ -275,6 +283,12 @@ fn font_size_percent_or_default<'de, D: Deserializer<'de>>(
     json: D,
 ) -> Result<Option<u16>, D::Error> {
     valid_or_default("font_size_percent", "100%", json)
+}
+
+fn sidebar_section_font_size_or_default<'de, D: Deserializer<'de>>(
+    json: D,
+) -> Result<Option<u16>, D::Error> {
+    valid_or_default("sidebar_section_font_size", "13 pt", json)
 }
 
 fn font_family_or_default<'de, D: Deserializer<'de>>(json: D) -> Result<Option<String>, D::Error> {
@@ -386,6 +400,7 @@ mod tests {
                     sidebar_width: Some(311),
                     dm_list_width: Some(205),
                     font_size_percent: Some(115),
+                    sidebar_section_font_size: Some(15),
                     font_family: Some("DejaVu Sans".to_owned()),
                     edit_enter_adds_line: true,
                     theme_mode: ThemeMode::Light,
@@ -473,6 +488,26 @@ mod tests {
         let serialized = serde_json::to_string(&back)?;
         assert!(!serialized.contains("width"));
         assert!(!serialized.contains("download_dir"));
+        Ok(())
+    }
+
+    #[test]
+    fn sidebar_section_font_size_is_rollback_safe() -> Result<(), serde_json::Error> {
+        let custom = AppSettings {
+            prefs: UserPreferences {
+                sidebar_section_font_size: Some(16),
+                ..UserPreferences::default()
+            },
+            ..AppSettings::default()
+        };
+        let old: Settings031 = serde_json::from_str(&serde_json::to_string(&custom)?)?;
+        assert_eq!(old, Settings031::default());
+
+        let invalid: AppSettings = serde_json::from_str(r#"{"sidebar_section_font_size": "big"}"#)?;
+        assert_eq!(invalid.prefs.sidebar_section_font_size, None);
+
+        let default_json = serde_json::to_string(&AppSettings::default())?;
+        assert!(!default_json.contains("sidebar_section_font_size"));
         Ok(())
     }
 

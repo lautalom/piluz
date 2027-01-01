@@ -19,7 +19,7 @@ use crate::state::{
     ChannelRow, ChannelTopicFilterState, HasViewState, PiluzViewState, SIDEBAR_FOLD_AT_END,
     SIDEBAR_TOPIC_CAP, SIDEBAR_TOPIC_PREVIEW, TopicRow, display_topic,
 };
-use crate::theme::{BODY, Palette, SECTION, SMALL};
+use crate::theme::{BODY, Palette, SMALL, sidebar_section_style};
 use crate::view::{
     empty_label, name_for, open_conversation, parse_hex_color, single_line_input, skeleton_rows,
     unread_badge, unsent_mark, with_unread, with_unsent,
@@ -955,25 +955,34 @@ fn muted_toggle<S: HasViewState>(
 /// The Channels heading, with the [`toggle_filter_button`] and the [`toggle_all_button`] at its end
 /// when there are any. The row is as high without them, or the filter under it would jump as it is
 /// typed in.
-fn channels_header(p: &Palette, tr: Tr, buttons: impl IntoIterator<Item = El>) -> El {
+fn channels_header(
+    p: &Palette,
+    v: &PiluzViewState,
+    tr: Tr,
+    buttons: impl IntoIterator<Item = El>,
+) -> El {
     let heading = t!(tr, "sidebar.channels");
+    let size_pt = v.sidebar_section_font_size();
+    let row_h = (f32::from(size_pt) + 12.0).max(24.0) + 12.0 + 6.0;
     row()
         .key("channels-header")
         .w_full()
-        .h(18.0 + 24.0 + 4.0)
+        .h(row_h)
+        .mt(8.0)
         .pl(16.0)
         .pr(12.0)
-        .pt(18.0)
-        .pb(4.0)
+        .pt(12.0)
+        .pb(6.0)
         .gap(4.0)
+        .border_sides([1.0, 0.0, 0.0, 0.0], p.hairline)
         .justify_between()
         .center_y()
         .child(
             text(heading)
                 .key("channels-label")
                 .role("heading")
-                .font(SECTION)
-                .color(p.text_faint)
+                .font(sidebar_section_style(size_pt))
+                .color(p.text_muted)
                 .grow(1.0)
                 .min_w(0.0)
                 .truncate()
@@ -1042,7 +1051,7 @@ pub(crate) fn channels_section<S: HasViewState>(
     // Skeleton bars only stand in before any Organization exists; a connected Organization with
     // nothing to list says so.
     if !v.status.has_accounts {
-        let mut out = vec![channels_header(p, tr, None)];
+        let mut out = vec![channels_header(p, v, tr, None)];
         out.extend(skeleton_rows(
             p,
             "channel-skeleton",
@@ -1088,7 +1097,7 @@ pub(crate) fn channels_section<S: HasViewState>(
 
     let toggle_filter = (!channels.is_empty()).then(|| toggle_filter_button::<S>(p, v));
     let buttons = toggle_filter.into_iter().chain(toggle_all);
-    let mut out = vec![channels_header(p, tr, buttons)];
+    let mut out = vec![channels_header(p, v, tr, buttons)];
     if !channels.is_empty() && v.shows_channel_filter() {
         out.push(filter_field::<S>(p, v));
     }

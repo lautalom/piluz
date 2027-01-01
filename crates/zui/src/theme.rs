@@ -906,6 +906,11 @@ pub(crate) const SECTION: TextStyle = TextStyle::new(11.0, 600.0);
 pub(crate) const MONO: TextStyle = TextStyle::new(12.5, 400.0).mono();
 pub(crate) const MONO_SMALL: TextStyle = TextStyle::new(11.0, 500.0).mono();
 
+/// Typography for sidebar section headings (Channels, People / Direct Messages).
+pub(crate) fn sidebar_section_style(size_pt: u16) -> TextStyle {
+    TextStyle::new(f32::from(size_pt), 700.0)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

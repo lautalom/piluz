@@ -64,8 +64,9 @@ pub const DM_INBOX_PAGE: usize = 40;
 
 pub use zmodel::{
     BackgroundError, BackgroundStrength, BackgroundStyle, FONT_SIZE_DEFAULT, FONT_SIZE_MAX,
-    FONT_SIZE_MIN, FONT_SIZE_STEP, ThemeMode, ThemePreset, UpdateFrequency, UpdateMode,
-    UserPreferences,
+    FONT_SIZE_MIN, FONT_SIZE_STEP, SIDEBAR_SECTION_FONT_SIZE_DEFAULT,
+    SIDEBAR_SECTION_FONT_SIZE_MAX, SIDEBAR_SECTION_FONT_SIZE_MIN, SIDEBAR_SECTION_FONT_SIZE_STEP,
+    ThemeMode, ThemePreset, UpdateFrequency, UpdateMode, UserPreferences,
 };
 
 /// How many Direct Message rows of the Inbox load an avatar, from the top of the list. The rest
@@ -1806,6 +1807,14 @@ impl PiluzViewState {
             let clamped = UserPreferences::clamp_font_size(pct);
             f32::from(clamped) / 100.0
         })
+    }
+
+    /// The sidebar section heading font size in points.
+    pub(crate) fn sidebar_section_font_size(&self) -> u16 {
+        self.shared.prefs.sidebar_section_font_size.map_or(
+            SIDEBAR_SECTION_FONT_SIZE_DEFAULT,
+            UserPreferences::clamp_sidebar_section_font_size,
+        )
     }
 
     /// The `(sans, mono)` CSS family lists for `font_family`.

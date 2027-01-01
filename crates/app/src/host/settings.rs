@@ -70,6 +70,17 @@ pub(super) fn load(data_dir: &Path) -> AppSettings {
             );
         }
     }
+    if let Some(size) = settings.prefs.sidebar_section_font_size {
+        let used = UserPreferences::clamp_sidebar_section_font_size(size);
+        if used != size {
+            tracing::warn!(
+                setting = "sidebar_section_font_size",
+                value = size,
+                used,
+                "a saved sidebar section font size is out of range"
+            );
+        }
+    }
     settings
 }
 
@@ -173,6 +184,7 @@ mod tests {
         change(&mut first, SettingsChange::SidebarWidth(Some(311)));
         change(&mut first, SettingsChange::DmListWidth(Some(205)));
         change(&mut first, SettingsChange::FontSize(Some(115)));
+        change(&mut first, SettingsChange::SidebarSectionFontSize(Some(15)));
         change(
             &mut first,
             SettingsChange::FontFamily(Some("DejaVu Sans".to_owned())),
@@ -207,6 +219,7 @@ mod tests {
                     sidebar_width: Some(311),
                     dm_list_width: Some(205),
                     font_size_percent: Some(115),
+                    sidebar_section_font_size: Some(15),
                     font_family: Some("DejaVu Sans".to_owned()),
                     edit_enter_adds_line: true,
                     theme_mode: zmodel::ThemeMode::Light,
@@ -230,6 +243,7 @@ mod tests {
                 sidebar_width: Some(311),
                 dm_list_width: Some(205),
                 font_size_percent: Some(115),
+                sidebar_section_font_size: Some(15),
                 font_family: Some("DejaVu Sans".to_owned()),
                 edit_enter_adds_line: true,
                 theme_mode: zmodel::ThemeMode::Light,

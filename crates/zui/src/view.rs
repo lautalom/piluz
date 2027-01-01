@@ -36,8 +36,8 @@ use crate::state::{
     UpdateNotice, UpdateProgress, UpdateStep, display_topic, view_title,
 };
 use crate::theme::{
-    self, BODY, COMPACT_HEADER, HEADER_HEIGHT, HEADING, NARROW_WINDOW, Palette, SECTION,
-    SIDEBAR_WIDTH, SMALL, STATUS_HEIGHT,
+    self, BODY, COMPACT_HEADER, HEADER_HEIGHT, HEADING, NARROW_WINDOW, Palette, SIDEBAR_WIDTH,
+    SMALL, STATUS_HEIGHT, sidebar_section_style,
 };
 use crate::virtual_views::{
     conversation_badge, drafts_view, feed_empty, local_search_badge, local_search_notes,
@@ -349,16 +349,26 @@ pub(crate) fn badge_count(n: usize) -> String {
     }
 }
 
-pub(crate) fn section_label(p: &Palette, key: &'static str, label: &'static str) -> El {
+pub(crate) fn section_label(
+    p: &Palette,
+    v: &PiluzViewState,
+    key: &'static str,
+    label: &'static str,
+) -> El {
     text(label)
         .key(key)
         .role("heading")
-        .font(SECTION)
-        .color(p.text_faint)
+        .font(sidebar_section_style(v.sidebar_section_font_size()))
+        .color(p.text_muted)
+        .w_full()
+        .mt(8.0)
         .pl(16.0)
-        .pt(18.0)
-        .pb(4.0)
+        .pr(12.0)
+        .pt(12.0)
+        .pb(6.0)
+        .border_sides([1.0, 0.0, 0.0, 0.0], p.hairline)
         .truncate()
+        .help_when_truncated(label)
 }
 
 /// Grey bars standing in for rows that load once an Organization is connected.
@@ -804,7 +814,12 @@ fn sidebar<S: HasViewState>(p: &Palette, v: &PiluzViewState, touch: bool) -> El 
                 .pb(12.0)
                 .children(views_section::<S>(p, v))
                 .children(channels_section::<S>(p, v, touch))
-                .child(section_label(p, "people-label", t!(tr, "sidebar.people")))
+                .child(section_label(
+                    p,
+                    v,
+                    "people-label",
+                    t!(tr, "sidebar.people"),
+                ))
                 .children(
                     v.status
                         .has_accounts

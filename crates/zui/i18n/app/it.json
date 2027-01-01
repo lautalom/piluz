@@ -352,6 +352,8 @@
   "settings.background_save_failed": "Impossibile salvare l’immagine selezionata.",
   "settings.font_size": "Dimensione carattere",
   "settings.font_size_default": "Predefinita",
+  "settings.sidebar_section_font_size": "Intestazioni della barra laterale",
+  "settings.sidebar_section_font_size_hint": "Dimensione delle intestazioni di sezione come Canali e Persone.",
   "settings.font_family": "Carattere",
   "settings.font_family_hint": "Scegli un carattere di sistema per l’interfaccia.",
   "settings.compact_topics": "Elenchi compatti",
