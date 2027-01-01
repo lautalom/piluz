@@ -5,7 +5,7 @@
 
 use std::fmt;
 
-use rune::{El, FileDialogOptions, Tx, col, row, text};
+use rune::{El, FileDialogOptions, Tx, row, text};
 use zmodel::{
     AccountId, AccountState, AvatarError, AvatarUpdateState, ConnectionState, OwnUpdateState,
     UiAction, UserId, UserStatus,
@@ -21,6 +21,8 @@ use crate::view::push_action;
 
 /// Extensions of the image formats the file picker offers.
 const PICTURE_EXTENSIONS: [&str; 5] = ["png", "jpg", "jpeg", "gif", "webp"];
+/// What the avatar and the name take before the buttons go under them.
+const NAME_ROOM: f32 = 120.0;
 
 /// The signed-in user of one Account, as Settings shows them. `Debug` leaves out the name, the
 /// user's ID, and the picture's URL.
@@ -165,10 +167,11 @@ pub(crate) fn picture<S: HasViewState>(
     let button = |key: &'static str, label: &str| {
         small_button(p, key, label, label, false).disabled(updating || offline)
     };
+    // Beside the name, or under it together where the dialog has no room for that.
     let buttons = (!profile.changes_disabled).then(|| {
         row()
             .key("buttons")
-            .w_full()
+            .max_w_full()
             .flex_wrap()
             .gap(8.0)
             .child(
@@ -192,38 +195,41 @@ pub(crate) fn picture<S: HasViewState>(
             .w_full()
             .wrap_anywhere()
     };
+    let identity = row()
+        .key("identity")
+        .w(NAME_ROOM)
+        .grow(1.0)
+        .min_w(NAME_ROOM)
+        .gap(12.0)
+        .center_y()
+        .child(avatar_circle(
+            p,
+            pixels,
+            &initials(&profile.name),
+            profile.user_id.map_or(0, |id| id.0),
+            MediaSlot::Avatar.max_pt()[0],
+            None,
+            p.content,
+        ))
+        .child(
+            text(profile.name.clone())
+                .key("user")
+                .font(BODY)
+                .color(p.text)
+                .grow(1.0)
+                .min_w(0.0)
+                .truncate(),
+        );
     section(p, "settings-picture", t!(tr, "settings.picture"))
         .child(
             row()
                 .key("profile")
                 .w_full()
+                .flex_wrap()
                 .gap(12.0)
                 .center_y()
-                .child(avatar_circle(
-                    p,
-                    pixels,
-                    &initials(&profile.name),
-                    profile.user_id.map_or(0, |id| id.0),
-                    MediaSlot::Avatar.max_pt()[0],
-                    None,
-                    p.content,
-                ))
-                .child(
-                    col()
-                        .key("who")
-                        .grow(1.0)
-                        .min_w(0.0)
-                        .gap(6.0)
-                        .child(
-                            text(profile.name.clone())
-                                .key("user")
-                                .font(BODY)
-                                .color(p.text)
-                                .w_full()
-                                .truncate(),
-                        )
-                        .children(buttons),
-                ),
+                .child(identity)
+                .children(buttons),
         )
         .children(note.map(|note| line("note", note.to_owned()).role("status")))
         .children(error.map(|error| line("error", error).role("alert").color(p.danger)))

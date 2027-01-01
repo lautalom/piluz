@@ -156,6 +156,7 @@ impl PiluzViewState {
     pub fn open_settings(&mut self) {
         let section = self.last_settings_section;
         self.restart_status_editor();
+        self.settings_drag = None;
         self.open_overlay(ActiveOverlay::Settings(SettingsOverlay {
             section,
             menu: None,

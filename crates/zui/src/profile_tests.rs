@@ -12,6 +12,7 @@ use crate::i18n::translated_and_english_locales;
 use crate::layout_tests::{
     SHORT, TILED, assert_audit_clean, element, press, settle, show, sized, within,
 };
+use crate::tests::frames;
 use crate::{PiluzViewState, demo_channels_app_state};
 
 type Window = Runtime<PiluzViewState>;
@@ -331,5 +332,56 @@ fn the_picture_section_fits_in_every_locale() {
                 assert_audit_clean(&rt, &what);
             }
         }
+    }
+}
+
+/// The avatar, the name, and both buttons, as `[x, y, width, height]`.
+fn picture_parts(rt: &Window) -> [[f32; 4]; 4] {
+    ["profile/identity/avatar", "identity/user", CHANGE, REMOVE].map(|key| element(rt, key).rect)
+}
+
+fn middle([_, y, _, h]: [f32; 4]) -> f32 {
+    y + h / 2.0
+}
+
+#[test]
+fn the_buttons_sit_beside_the_name_where_there_is_room() {
+    for size in [SHORT, TILED, (1400.0, 900.0)] {
+        let mut rt = sized(settings(&app()), size);
+        for locale in translated_and_english_locales() {
+            let mut v = settings(&app());
+            v.set_locale(locale);
+            show(&mut rt, v);
+            let what = format!("{size:?} {locale}");
+            let [avatar, name, change, remove] = picture_parts(&rt);
+            assert_eq!(change[1], remove[1], "{what}: one row");
+            assert!((middle(change) - middle(avatar)).abs() <= 1.0, "{what}");
+            assert!(change[0] >= name[0] + name[2], "{what}: after the name");
+            assert!(name[2] >= 60.0, "{what}: the name keeps room");
+        }
+    }
+}
+
+#[test]
+fn a_narrow_dialog_puts_the_buttons_under_the_name() {
+    // The smallest dialog, and a window narrower than it.
+    for size in [(1400.0, 900.0), (360.0, 640.0)] {
+        let mut v = settings(&app());
+        v.set_locale("it");
+        let mut rt = sized(v, size);
+        let [x, y, w, h] = element(&rt, "settings/resize-corner").rect;
+        let (x, y) = (x + w / 2.0, y + h / 2.0);
+        rt.pointer_down(x, y);
+        frames(&mut rt, 1);
+        rt.pointer_move(x - 2000.0, y - 2000.0);
+        frames(&mut rt, 1);
+        rt.pointer_up(x - 2000.0, y - 2000.0);
+        settle(&mut rt);
+        let what = format!("{size:?}");
+        let [avatar, _, change, remove] = picture_parts(&rt);
+        assert!(change[1] >= avatar[1] + avatar[3], "{what}");
+        let area = element(&rt, "/settings-picture").rect;
+        assert!(within(change, area) && within(remove, area), "{what}");
+        assert_audit_clean(&rt, &what);
     }
 }

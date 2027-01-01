@@ -33,6 +33,7 @@ use crate::pane_resize::PaneDrag;
 use crate::profile::ProfileView;
 use crate::render_doc::{INLINE_IMAGE_MAX, LINK_THUMB, UNKNOWN_IMAGE, fit_within};
 use crate::settings::SettingsSection;
+use crate::settings_resize::{DialogDrag, DialogSize};
 use crate::theme::IMAGE_MAX;
 
 /// Topics the sidebar lists per Channel at most, most recent first, and the open one when it is
@@ -1296,6 +1297,10 @@ pub struct PiluzViewState {
     pub pending_join: BTreeSet<ChannelId>,
     /// The pane whose edge the user is dragging.
     pub(crate) pane_drag: Option<PaneDrag>,
+    /// The size the user gave the Settings dialog.
+    pub(crate) settings_size: DialogSize,
+    /// A resize handle of the Settings dialog that is held down.
+    pub(crate) settings_drag: Option<DialogDrag>,
     /// The signed-in user of the active Organization, for Settings and the sidebar's last row.
     pub profile: Option<ProfileView>,
     /// The status the user is writing for that Organization.
@@ -1414,6 +1419,8 @@ impl Default for PiluzViewState {
             all_channels: Vec::new(),
             pending_join: BTreeSet::new(),
             pane_drag: None,
+            settings_size: DialogSize::default(),
+            settings_drag: None,
             profile: None,
             status_editor: StatusEditor::default(),
             picture_picker_failed: false,
@@ -1543,6 +1550,8 @@ impl fmt::Debug for PiluzViewState {
             .field("all_channels", &self.all_channels.len())
             .field("pending_join", &self.pending_join)
             .field("pane_drag", &self.pane_drag)
+            .field("settings_size", &self.settings_size)
+            .field("settings_drag", &self.settings_drag)
             .field("profile", &self.profile)
             .field("status_editor", &self.status_editor)
             .field("picture_picker_failed", &self.picture_picker_failed)
