@@ -46,14 +46,16 @@ pub use state::{
     DEFAULT_TYPING_EXPIRY_MS, DEFAULT_TYPING_STARTED_WAIT_MS, DEFAULT_TYPING_STOPPED_WAIT_MS,
     DeleteError, DeleteFailure, DmInboxFlags, DmPreview, DmSummary, EditMessageState,
     LinkedMessage, MESSAGE_WINDOW_CAPACITY, MessageView, MessageWindow, OutgoingTypingState,
-    PresenceStatus, ReactionView, ServerSearch, TopicSummary, TypingEntry, UploadState,
-    UserPresence, UserSummary, WriteError, conversation_of, custom_realm_icon, dm_preview_snippet,
+    OwnUpdateError, OwnUpdateState, PresenceStatus, ReactionView, ServerSearch, StatusEmoji,
+    TopicSummary, TypingEntry, UploadState, UserPresence, UserStatus, UserSummary, WriteError,
+    conversation_of, custom_realm_icon, dm_preview_snippet,
 };
 pub use topic_starts::{TopicStart, TopicStarts};
 pub use unread::{InboxEntry, UnreadTracker};
 pub use widget::{
     PollOptionView, PollView, TodoTaskView, TodoView, WidgetView, replay_submessages,
 };
+pub use zapi::MAX_STATUS_TEXT_CHARS;
 
 /// Errors from model validation.
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]

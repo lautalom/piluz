@@ -23,9 +23,10 @@ use crate::{
     AccountId, AccountState, ActiveView, AppState, AvatarError, AvatarUpdateState, ChannelId,
     ChannelSummary, ConnectionState, ConversationKey, CrossOrgHit, CustomEmoji, DeleteError,
     DeleteFailure, DmInboxFlags, DmPreview, DraftKey, DraftText, EditMessageState, LinkedMessage,
-    MessageId, MessageView, OutboxEntry, OutgoingTypingState, RedactedDraftKey, ServerSearch,
-    TopicSummary, TypingEntry, UploadState, UserId, UserPresence, UserSummary, VisibilityPolicy,
-    WidgetView, WriteError, dm_preview_snippet, outbox, parse_search_query,
+    MessageId, MessageView, OutboxEntry, OutgoingTypingState, OwnUpdateError, OwnUpdateState,
+    RedactedDraftKey, ServerSearch, TopicSummary, TypingEntry, UploadState, UserId, UserPresence,
+    UserStatus, UserSummary, VisibilityPolicy, WidgetView, WriteError, dm_preview_snippet, outbox,
+    parse_search_query,
 };
 
 /// Messages requested per history page: when a Conversation opens, when scrolling back, and
@@ -128,6 +129,13 @@ pub enum UiAction {
     /// Remove the picture the user uploaded in the active Account. Ignored without one, and in the
     /// same cases as [`UiAction::UploadAvatar`].
     ResetAvatar,
+    /// Show others when the user of the active Account is online, or appear offline to them. Ignored
+    /// while another such change is under way.
+    SetPresenceEnabled(bool),
+    /// Replace the status of the user of the active Account. An empty one clears it. Whitespace
+    /// around the text is dropped. Ignored when the text is over [`zapi::MAX_STATUS_TEXT_CHARS`] and
+    /// while another change of the status is under way.
+    SetStatus(UserStatus),
     /// Switch the main pane. Opening a Conversation this way is the same as
     /// [`UiAction::OpenConversation`].
     OpenView(ActiveView),
@@ -310,6 +318,8 @@ impl fmt::Debug for UiAction {
                 dbg_struct_arm!(f, UploadAvatar, exhaustive, account, path => "path_len": path.as_os_str().len())
             }
             Self::ResetAvatar => f.write_str("ResetAvatar"),
+            Self::SetPresenceEnabled(on) => f.debug_tuple("SetPresenceEnabled").field(on).finish(),
+            Self::SetStatus(status) => f.debug_tuple("SetStatus").field(status).finish(),
             Self::OpenView(v) => f.debug_tuple("OpenView").field(v).finish(),
             Self::LoadTopicStarts { channel_id, topics } => {
                 dbg_struct_arm!(f, LoadTopicStarts, exhaustive, channel_id, topics => "topics": topics.len())
@@ -1539,6 +1549,18 @@ fn reduce_response(
                 apply_avatar_result(acct, result);
             }
         }
+        AccountResponse::PresenceEnabledUpdated { enabled, result } => {
+            if let Some(acct) = state.account_mut(&account) {
+                let value = &mut acct.user_presence_enabled;
+                acct.presence_update.finish(value, enabled, result);
+            }
+        }
+        AccountResponse::StatusUpdated { status, result } => {
+            if let Some(acct) = state.account_mut(&account) {
+                let value = &mut acct.own_status;
+                acct.status_update.finish(value, status, result);
+            }
+        }
         AccountResponse::FlagsUpdated {
             message_ids,
             op,
@@ -2574,7 +2596,17 @@ fn apply_event(acct: &mut AccountState, now: Now, event: ZulipEvent, fx: &mut Ve
         }
         ZulipEvent::UserSettings(raw) => {
             if let Some(enabled) = raw.parse_user_settings_presence_enabled() {
-                acct.user_presence_enabled = enabled;
+                acct.server_set_presence_enabled(enabled);
+            }
+        }
+        ZulipEvent::UserStatus(raw) => {
+            let me = acct.user_id;
+            let parsed = raw.parse_user_status(|id| {
+                let own = (me == Some(UserId(id))).then(|| acct.own_status.clone());
+                own.unwrap_or_default().into()
+            });
+            if let Some((_, status)) = parsed.filter(|(id, _)| me == Some(UserId(*id))) {
+                acct.server_set_own_status(status.into());
             }
         }
         // `Restart` included: the supervisor owns the connection state, and it replaces the
@@ -3424,6 +3456,25 @@ fn begin_avatar_update(acct: &mut AccountState) -> bool {
         AvatarUpdateState::Updating
     } else {
         AvatarUpdateState::Failed(AvatarError::Offline)
+    };
+    online
+}
+
+/// Whether a change of the user's own presence setting or status to `value` can start, and if so
+/// marks it as started. One of each runs at a time. Offline it fails at once.
+fn begin_own_update<T>(
+    connection: ConnectionState,
+    update: &mut OwnUpdateState<T>,
+    value: T,
+) -> bool {
+    if matches!(update, OwnUpdateState::Updating(_)) {
+        return false;
+    }
+    let online = connection == ConnectionState::Connected;
+    *update = if online {
+        OwnUpdateState::Updating(value)
+    } else {
+        OwnUpdateState::Failed(OwnUpdateError::Offline)
     };
     online
 }
@@ -4348,6 +4399,27 @@ fn ui_action(state: &mut AppState, action: UiAction, fx: &mut Vec<Effect>) {
                 fx.push(Effect::Request {
                     account: acct.id.clone(),
                     request: AccountRequest::ResetAvatar,
+                });
+            }
+        }
+        UiAction::SetPresenceEnabled(enabled) => {
+            if enabled != acct.user_presence_enabled
+                && begin_own_update(acct.connection, &mut acct.presence_update, enabled)
+            {
+                fx.push(Effect::Request {
+                    account: acct.id.clone(),
+                    request: AccountRequest::SetPresenceEnabled { enabled },
+                });
+            }
+        }
+        UiAction::SetStatus(mut status) => {
+            status.text = status.text.trim().to_owned();
+            if status.text.chars().count() <= zapi::MAX_STATUS_TEXT_CHARS
+                && begin_own_update(acct.connection, &mut acct.status_update, status.clone())
+            {
+                fx.push(Effect::Request {
+                    account: acct.id.clone(),
+                    request: AccountRequest::SetStatus { status },
                 });
             }
         }

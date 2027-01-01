@@ -1139,6 +1139,42 @@ fn presence_names_nobody_in_the_log() -> Result<(), serde_json::Error> {
 }
 
 #[test]
+fn a_status_never_reaches_the_log() -> Result<(), serde_json::Error> {
+    let forbidden = ["interview", "secret_emoji", "1f4a3"];
+    let dto: zapi::UserStatusDto = serde_json::from_value(serde_json::json!({
+        "status_text": "at an interview", "emoji_name": "secret_emoji", "emoji_code": "1f4a3",
+        "reaction_type": "unicode_emoji"
+    }))?;
+    assert_debug_and_log_clean(&dto, &forbidden, "UserStatusDto");
+    let event: ZulipEvent = serde_json::from_value(serde_json::json!({
+        "type": "user_status", "user_id": 7, "status_text": "at an interview",
+        "emoji_name": "secret_emoji", "emoji_code": "1f4a3"
+    }))?;
+    assert_debug_and_log_clean(&event, &forbidden, "UserStatus");
+    let status = zmodel::UserStatus::from(dto);
+    assert_debug_and_log_clean(
+        &UiAction::SetStatus(status.clone()),
+        &forbidden,
+        "SetStatus",
+    );
+    let request = zmodel::AccountRequest::SetStatus {
+        status: status.clone(),
+    };
+    let command = zsync::SyncCommand::Request(request);
+    assert_debug_and_log_clean(&command, &forbidden, "SetStatus");
+    let response = zmodel::AccountResponse::StatusUpdated {
+        status: status.clone(),
+        result: Ok(()),
+    };
+    assert_debug_and_log_clean(&response, &forbidden, "StatusUpdated");
+    let mut acct = zmodel::AccountState::new(AccountId("acct-1".to_owned()), "https://z.test");
+    acct.status_update = zmodel::OwnUpdateState::Updating(status.clone());
+    acct.own_status = status;
+    assert_debug_and_log_clean(&acct, &forbidden, "own_status");
+    Ok(())
+}
+
+#[test]
 fn organization_icon_urls_never_reach_the_log() -> Result<(), serde_json::Error> {
     const ICON: &str = "https://icons.zune.test/user_avatars/2/realm/a1b2c3.png?sig=SIGVALUE1";
     let forbidden = ["icons.zune.test", "a1b2c3", "SIGVALUE1", "user_avatars"];
@@ -1623,6 +1659,7 @@ fn server_settings_external_auth_and_realm_emoji_debug_redact_urls()
         realm_icon_url: None,
         realm_icon_source: None,
         user_settings: None,
+        user_status: None,
     };
     let direct = format!(
         "{settings:?} {settings:#?} {register:?} {register:#?} {custom_emoji:?} {custom_emoji:#?}"

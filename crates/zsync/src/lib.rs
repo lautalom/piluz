@@ -35,7 +35,7 @@ use zapi::{
 };
 use zmodel::{
     AccountId, AccountRequest, AccountResponse, AvatarError, ChannelId, DeleteFailure, DraftKey,
-    MessageId, SendFailure, TopicSummary, UserId, history_before_id,
+    MessageId, OwnUpdateError, SendFailure, TopicSummary, UserId, history_before_id,
 };
 
 pub use zmodel::{AccountRequest as SyncRequest, AccountResponse as SyncResponse, ConnectionState};
@@ -764,6 +764,8 @@ impl Presence {
         age < ACTIVE_AFTER_INPUT || (since_ping && age <= ACTIVE_AFTER_INPUT.max(self.interval))
     }
 
+    /// Reports go on while the user is invisible: the server ignores what they say about the user
+    /// then, and the answers are how this client learns who else is around.
     fn send(&mut self, client: ZulipClient) {
         let now = Instant::now();
         let active = self.take_active(now);
@@ -1302,6 +1304,20 @@ async fn run_write(
                     .map(|resp| resp.avatar_url)
                     .map_err(|err| AvatarError::Request(write_err(err)));
                 SyncSignal::Response(AccountResponse::AvatarUpdated { result })
+            }
+            AccountRequest::SetPresenceEnabled { enabled } => {
+                let result = client
+                    .set_presence_enabled(enabled)
+                    .await
+                    .map_err(|err| OwnUpdateError::Request(write_err(err)));
+                SyncSignal::Response(AccountResponse::PresenceEnabledUpdated { enabled, result })
+            }
+            AccountRequest::SetStatus { status } => {
+                let result = client
+                    .update_user_status(&status.clone().into())
+                    .await
+                    .map_err(|err| OwnUpdateError::Request(write_err(err)));
+                SyncSignal::Response(AccountResponse::StatusUpdated { status, result })
             }
             AccountRequest::SetTyping { request } => {
                 if let Err(err) = client.set_typing(&request).await {

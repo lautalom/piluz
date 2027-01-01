@@ -113,6 +113,7 @@ pub fn view<S: HasViewState>(state: &S, cx: &mut Cx<S>) -> El {
     let settings_menu = frequency_menu::<S>(&p, v);
     let fonts_menu = font_family_menu::<S>(&p, v);
     let mcp_hover = crate::mcp_status::mcp_hover_overlay(&p, v);
+    let own_status = crate::own_status::own_status_panel::<S>(&p, v, sidebar_shown);
     let mcp_panel = crate::mcp_status::mcp_panel::<S>(&p, v);
     let window = col()
         .key("window")
@@ -171,6 +172,7 @@ pub fn view<S: HasViewState>(state: &S, cx: &mut Cx<S>) -> El {
         .children(image)
         .children(mcp_hover)
         .children(mcp_panel)
+        .children(own_status)
 }
 
 pub(crate) fn push_action<S: HasViewState>(action: UiAction) -> impl Fn(&mut S) + 'static {
@@ -810,7 +812,7 @@ fn sidebar<S: HasViewState>(p: &Palette, v: &PiluzViewState, touch: bool) -> El 
                 )
                 .children(people),
         );
-    p.apply_pane_blur(sidebar)
+    p.apply_pane_blur(sidebar.children(crate::own_status::own_status_button::<S>(p, v)))
 }
 
 /// A button of a message, drawn as a picture.

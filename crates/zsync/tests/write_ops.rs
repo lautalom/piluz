@@ -15,7 +15,7 @@ use zapi::{
 use zmock::Fault;
 use zmodel::{
     AccountId, AccountRequest, AccountResponse, AvatarError, ChannelId, ConversationKey,
-    DeleteFailure, DraftKey, MessageId, SendFailure,
+    DeleteFailure, DraftKey, MessageId, OwnUpdateError, SendFailure, UserStatus,
 };
 use zsync::{SyncCommand, SyncSignal};
 
@@ -881,4 +881,72 @@ fn debug_omits_bodies_filenames_bytes_and_urls() {
     assert!(texts[7].contains("HTTP 413"), "{}", texts[7]);
     assert!(texts[8].contains("has_avatar"), "{}", texts[8]);
     assert!(texts[9].contains("42"), "{}", texts[9]);
+}
+
+#[tokio::test]
+async fn presence_and_status_changes_reach_the_server_or_say_why_not() -> TestResult {
+    let h = Harness::connected().await?;
+    let me = zmock::MockConfig::default().user_id;
+    let status = UserStatus {
+        text: "Commuting".to_owned(),
+        emoji: Some(zmodel::StatusEmoji {
+            name: "bus".to_owned(),
+            code: "1f68c".to_owned(),
+            reaction_type: "unicode_emoji".to_owned(),
+        }),
+    };
+    let set = |status: &UserStatus| {
+        SyncCommand::Request(AccountRequest::SetStatus {
+            status: status.clone(),
+        })
+    };
+    h.send(set(&status))?;
+    let answer = |wanted: UserStatus| {
+        move |s: &SyncSignal| match s {
+            SyncSignal::Response(AccountResponse::StatusUpdated { status, result })
+                if *status == wanted =>
+            {
+                Some(result.clone())
+            }
+            _ => None,
+        }
+    };
+    let result = h.wait_for("the status", answer(status.clone())).await?;
+    assert_eq!(result, Ok(()));
+    assert_eq!(UserStatus::from(h.server.user_status(me)), status);
+
+    h.send(SyncCommand::Request(AccountRequest::SetPresenceEnabled {
+        enabled: false,
+    }))?;
+    let result = h
+        .wait_for("the setting", |s| match s {
+            SyncSignal::Response(AccountResponse::PresenceEnabledUpdated { enabled, result }) => {
+                Some((*enabled, result.clone()))
+            }
+            _ => None,
+        })
+        .await?;
+    assert_eq!(result, (false, Ok(())));
+    assert!(!h.server.user_presence_enabled());
+
+    // The error has nothing of what was sent.
+    let refused = UserStatus {
+        text: "secret".repeat(20),
+        emoji: None,
+    };
+    h.send(set(&refused))?;
+    let result = h.wait_for("the refusal", answer(refused.clone())).await?;
+    let Err(OwnUpdateError::Request(reason)) = result else {
+        return Err(format!("{result:?}").into());
+    };
+    assert!(
+        reason.contains("400") && !reason.contains("secret"),
+        "{reason}"
+    );
+
+    h.send(set(&UserStatus::default()))?;
+    let cleared = h.wait_for("the reset", answer(UserStatus::default()));
+    assert_eq!(cleared.await?, Ok(()));
+    assert!(UserStatus::from(h.server.user_status(me)).is_empty());
+    h.finish().await
 }

@@ -728,6 +728,22 @@ impl MockServer {
         self.mutate(|st| st.set_user_presence_enabled(enabled));
     }
 
+    /// Whether the mock user shows their presence.
+    pub fn user_presence_enabled(&self) -> bool {
+        self.shared.lock().config.user_presence_enabled
+    }
+
+    /// Replaces the status of `user_id`, as that user would, and queues `user_status`. Later
+    /// registrations report it.
+    pub fn set_user_status(&self, user_id: u64, status: zapi::UserStatusDto) {
+        self.mutate(|st| st.set_user_status(user_id, status));
+    }
+
+    /// The status of `user_id`, empty if they have none.
+    pub fn user_status(&self, user_id: u64) -> zapi::UserStatusDto {
+        self.shared.lock().user_status(user_id)
+    }
+
     /// Adds or removes a flag on messages as another of the user's clients would, and
     /// queues `update_message_flags`.
     pub fn update_flags_server(&self, ids: &[u64], add: bool, flag: &str) {

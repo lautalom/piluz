@@ -28,6 +28,7 @@ use crate::mcp_status::{McpClientStatus, default_mcp_binary_path};
 use crate::media::MEDIA_DIMENSIONS_CAP;
 pub use crate::media::{MEDIA_BYTE_CAP, MediaPlaceholder, MediaSlot, ViewMediaStore};
 use crate::overlay::ActiveOverlay;
+use crate::own_status::StatusEditor;
 use crate::pane_resize::PaneDrag;
 use crate::profile::ProfileView;
 use crate::render_doc::{INLINE_IMAGE_MAX, LINK_THUMB, UNKNOWN_IMAGE, fit_within};
@@ -1261,8 +1262,10 @@ pub struct PiluzViewState {
     pub pending_join: BTreeSet<ChannelId>,
     /// The pane whose edge the user is dragging.
     pub(crate) pane_drag: Option<PaneDrag>,
-    /// The signed-in user of the active Organization, for the profile picture in Settings.
+    /// The signed-in user of the active Organization, for Settings and the sidebar's last row.
     pub profile: Option<ProfileView>,
+    /// The status the user is writing for that Organization.
+    pub(crate) status_editor: StatusEditor,
     /// The file picker for a profile picture could not open.
     pub(crate) picture_picker_failed: bool,
     /// Absolute avatar URLs by the URL the server sent, for the Account in `avatar_realm`.
@@ -1378,6 +1381,7 @@ impl Default for PiluzViewState {
             pending_join: BTreeSet::new(),
             pane_drag: None,
             profile: None,
+            status_editor: StatusEditor::default(),
             picture_picker_failed: false,
             avatar_urls: HashMap::new(),
             avatar_realm: String::new(),
@@ -1506,6 +1510,7 @@ impl fmt::Debug for PiluzViewState {
             .field("pending_join", &self.pending_join)
             .field("pane_drag", &self.pane_drag)
             .field("profile", &self.profile)
+            .field("status_editor", &self.status_editor)
             .field("picture_picker_failed", &self.picture_picker_failed)
             .field("feed_loading", &self.feed_loading)
             .field("search_is_local", &self.search_is_local)
@@ -1984,7 +1989,9 @@ impl PiluzViewState {
             .filter(|(_, _, policy)| *policy == VisibilityPolicy::Followed)
             .map(|(channel, topic, _)| (channel, topic))
             .collect();
-        self.profile = acct.map(|a| self.project_profile(a));
+        let profile = acct.map(|a| self.project_profile(a));
+        self.sync_status_editor(profile.as_ref());
+        self.profile = profile;
         if let Some(ActiveOverlay::DmPicker(picker)) = &mut self.overlay {
             // Someone deactivated while selected can no longer be messaged.
             let users = &self.active_users;

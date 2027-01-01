@@ -20,7 +20,7 @@ use crate::{
     IDEMPOTENCY_KEY_HEADER, RawMessageResponse, ReactionRequest, RegisterRequest, RegisterResponse,
     SecretString, SendMessageRequest, SendMessageResponse, ServerSettings, SingleMessageResponse,
     TypingRequest, UpdateMessageRequest, UpdatePresenceRequest, UpdatePresenceResponse,
-    UploadResponse, check_feature_level,
+    UploadResponse, UserStatusDto, check_feature_level,
 };
 
 const USER_AGENT: &str = concat!("Piluz/", env!("CARGO_PKG_VERSION"));
@@ -588,6 +588,23 @@ impl ZulipClient {
         self.send(
             self.authed(Method::POST, "users/me/presence")?
                 .form(&req.to_form()),
+        )
+        .await
+    }
+
+    /// `PATCH /settings` for `presence_enabled`. `false` is Zulip's invisible mode: others see the
+    /// user as offline.
+    pub async fn set_presence_enabled(&self, enabled: bool) -> Result<(), ApiError> {
+        let form = [("presence_enabled", enabled.to_string())];
+        self.send_ok(self.authed(Method::PATCH, "settings")?.form(&form))
+            .await
+    }
+
+    /// `POST /users/me/status`: replaces the user's status, text and emoji. An empty one clears it.
+    pub async fn update_user_status(&self, status: &UserStatusDto) -> Result<(), ApiError> {
+        self.send_ok(
+            self.authed(Method::POST, "users/me/status")?
+                .form(&status.to_form()),
         )
         .await
     }
