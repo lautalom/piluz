@@ -7,6 +7,7 @@ Changes to Piluz are listed here. The format follows [Keep a Changelog](https://
 ### Added
 
 - Draggable vertical divider between Topic names and previews in the compact Topic list to resize the name column (double-click restores the default; saved in `settings.json` as `compact_topic_name_width`).
+- Compact view in the Combined Feed: the "Compact" toggle now appears in the Combined Feed header and shares the one-line row layout, resizable name column, and setting with Channel Topic lists. Clicking a compact row opens the message's Conversation.
 
 ### Changed
 

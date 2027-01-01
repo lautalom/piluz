@@ -669,3 +669,94 @@ fn the_compact_list_resizes_topic_name_and_body_columns() {
         "wheel over divider should scroll the list"
     );
 }
+
+#[test]
+fn the_combined_feed_shows_compact_rows_and_opens_their_conversation() {
+    let mut app = demo_channel_view_app_state();
+    let feed: Vec<_> = app.accounts[0].messages.iter().cloned().collect();
+    assert!(!feed.is_empty(), "the demo has messages");
+    app.accounts[0].feed_messages = feed;
+    open(&mut app, ActiveView::CombinedFeed);
+    let mut rt = sized(view_of(&app), TALL);
+    assert!(rt.state.supports_compact_list());
+    let Some(last) = rt.state.conversation.messages.last().cloned() else {
+        panic!("the demo Combined Feed has messages");
+    };
+    let last_index = rt.state.conversation.messages.len() - 1;
+    let row = format!("message-rows/m{}", last.id.0);
+    let classic = element(&rt, &row).rect[3];
+
+    click(&mut rt, "compact-topics");
+    assert!(rt.state.lists_compactly());
+    assert_eq!(element(&rt, &row).rect[3], 36.0);
+    assert!(classic > 36.0, "{classic}");
+    assert_eq!(
+        text_of(&rt, &format!("m{}/name", last.id.0)),
+        last.conversation_label
+    );
+    let preview = text_of(&rt, &format!("m{}/preview", last.id.0));
+    assert!(preview.contains(": "), "who, then what: {preview}");
+    assert_audit_clean(&rt, "compact-combined-feed");
+
+    // Keyboard actions on hidden message content do nothing.
+    rt.update(move |v, _| v.selected_message_index = Some(last_index));
+    drain_ui_actions(&mut rt.state);
+    for key in ["s", "e", "+", ">"] {
+        press(&mut rt, Key::Text(key.to_owned()));
+    }
+    assert!(drain_ui_actions(&mut rt.state).is_empty());
+    assert!(rt.state.emoji_picker.is_none());
+
+    // Clicking a compact row opens the message's conversation.
+    click(&mut rt, &row);
+    assert_eq!(
+        opened(&mut rt),
+        [ActiveView::for_conversation(last.conversation.clone())]
+    );
+
+    click(&mut rt, "compact-topics");
+    assert!(!rt.state.lists_compactly());
+    assert_eq!(element(&rt, &row).rect[3], classic);
+}
+
+#[test]
+fn compact_combined_feed_does_not_mark_unread_messages_read() {
+    let mut app = demo_channel_view_app_state();
+    let feed: Vec<_> = app.accounts[0].messages.iter().cloned().collect();
+    let Some(last) = feed.last().cloned() else {
+        panic!("the demo has messages");
+    };
+    app.accounts[0].feed_messages = feed;
+    if let ConversationKey::ChannelTopic { channel_id, topic } = &last.conversation {
+        app.accounts[0]
+            .unread
+            .add_channel_message(last.id, *channel_id, topic);
+    }
+    open(&mut app, ActiveView::CombinedFeed);
+    app.accounts[0].auto_mark_read = true;
+    // Start in compact mode so the unread row is shown as a one-line snippet first.
+    let mut v = view_of(&app);
+    v.shared.prefs.compact_topics = true;
+    let mut rt = sized(v, TALL);
+    assert!(rt.state.lists_compactly());
+    assert!(
+        rt.state.drain_seen_messages().is_empty(),
+        "compact snippet rows must not mark messages read"
+    );
+    // Calling record_visible_rows directly while compact clears on-screen media and queues nothing.
+    let noted = rt.state.record_visible_rows(rune::VisibleRows {
+        fully_visible: 0..20,
+        overlapping: 0..20,
+    });
+    assert!(!noted.seen_queued);
+    assert!(rt.state.drain_seen_messages().is_empty());
+
+    // Switching back to classic allows visible unread rows to be queued.
+    click(&mut rt, "compact-topics");
+    assert!(!rt.state.lists_compactly());
+    let seen = rt.state.drain_seen_messages();
+    assert!(
+        seen.contains(&last.id),
+        "classic view queues visible unread rows: {seen:?}"
+    );
+}

@@ -449,8 +449,8 @@ fn scroll_to_message(m: &MessageRow, tx: &mut Tx) {
 }
 
 fn act_on_selected_message(v: &mut PiluzViewState, key: &str, tx: &mut Tx) -> bool {
-    // The compact Topic list shows too little of a message to act on it.
-    if v.sidebar_covers_conversation() || v.lists_topics_compactly() {
+    // The compact list shows too little of a message to act on it.
+    if v.sidebar_covers_conversation() || v.lists_compactly() {
         return false;
     }
     let selected = v.selected_message_index;

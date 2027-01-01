@@ -1482,6 +1482,8 @@ fn message_list_row<S: HasViewState>(
     p: Palette,
     i: usize,
     now: LocalTime,
+    now_secs: i64,
+    compact_name_width: Option<f32>,
     touch: bool,
 ) -> El {
     let v = s.view_state();
@@ -1495,7 +1497,12 @@ fn message_list_row<S: HasViewState>(
         };
     }
     match v.conversation.messages.get(i - 1) {
-        Some(m) => message_row::<S>(&p, v, m, now, touch),
+        Some(m) => match compact_name_width {
+            Some(name_width) => {
+                crate::channel_view::compact_message_row::<S>(&p, v, m, now_secs, name_width)
+            }
+            None => message_row::<S>(&p, v, m, now, touch),
+        },
         None => match outbox_row_at(v, i) {
             Some(row) => outbox_row::<S>(&p, v, row, now),
             None => el().h(0.0),
@@ -1555,10 +1562,20 @@ fn list_time(v: &PiluzViewState) -> LocalTime {
     civil_time(now_secs.saturating_mul(1000), v.timestamp_tz)
 }
 
-pub(crate) fn message_list<S: HasViewState>(p: &Palette, v: &PiluzViewState, touch: bool) -> El {
-    let now = list_time(v);
+pub(crate) fn message_list<S: HasViewState>(
+    p: &Palette,
+    v: &PiluzViewState,
+    main_width: f32,
+    touch: bool,
+) -> El {
+    let now_secs = v.timestamp_now_secs.unwrap_or_else(current_unix_secs);
+    let now = civil_time(now_secs.saturating_mul(1000), v.timestamp_tz);
     let palette = *p;
-    let version = v.messages_version ^ v.theme_version(palette.is_dark);
+    let one_line = v.lists_compactly();
+    let name_width = v.compact_topic_name_width_in(main_width);
+    let compact_name_width = one_line.then_some(name_width);
+    let version =
+        crate::channel_view::compact_list_version(v, palette.is_dark, one_line, name_width);
     let list = col()
         .key(MESSAGE_LIST)
         .role("log")
@@ -1575,13 +1592,37 @@ pub(crate) fn message_list<S: HasViewState>(p: &Palette, v: &PiluzViewState, tou
                 .growth(GrowthSpec::default())
                 .virtual_rows::<S>(
                     1 + v.conversation.messages.len() + v.conversation.outbox.len(),
-                    ESTIMATED_ROW,
+                    if one_line {
+                        crate::channel_view::COMPACT_ROW
+                    } else {
+                        ESTIMATED_ROW
+                    },
                     message_list_key::<S>,
-                    move |s: &S, i| message_list_row::<S>(s, palette, i, now, touch),
+                    move |s: &S, i| {
+                        message_list_row::<S>(
+                            s,
+                            palette,
+                            i,
+                            now,
+                            now_secs,
+                            compact_name_width,
+                            touch,
+                        )
+                    },
                 )
                 .virtual_rows_version(version)
                 .on_visible_rows_detail::<S>(note_visible_rows::<S>),
         );
+    let divider = one_line
+        .then(|| {
+            crate::pane_resize::compact_topic_divider::<S>(
+                p,
+                v,
+                main_width,
+                v.conversation.messages.len() as f32 * crate::channel_view::COMPACT_ROW,
+            )
+        })
+        .flatten();
     // Rune keeps the scroll offset and the height the rows grow from under the list's path. Each
     // view gets its own, or a short Conversation would start where the end of the feed before it
     // was and glide up from there.
@@ -1591,6 +1632,7 @@ pub(crate) fn message_list<S: HasViewState>(p: &Palette, v: &PiluzViewState, tou
         .min_h(0.0)
         .w_full()
         .child(list)
+        .children(divider)
 }
 
 /// The title of the pane. In a Topic, the Channel's name in it goes to the Channel.
@@ -1679,7 +1721,7 @@ fn conversation_header<S: HasViewState>(
             },
         )
     });
-    let density = open_channel.map(|_| {
+    let density = v.supports_compact_list().then(|| {
         let shown = t!(tr, "channel.compact");
         let on = v.shared.prefs.compact_topics;
         toggle_button(p, "compact-topics", shown, on)
@@ -1809,7 +1851,7 @@ fn conversation<S: HasViewState>(
         Some(ActiveView::Drafts) => drafts_view::<S>(p, v),
         _ if v.is_feed_view() && conv.messages.is_empty() => feed_empty(p, v),
         _ if conv.messages.is_empty() && conv.outbox.is_empty() => empty_state(p, v),
-        _ => message_list::<S>(p, v, touch),
+        _ => message_list::<S>(p, v, main_width, touch),
     };
     let local_badge = v.is_feed_view().then(|| local_search_badge(p, v)).flatten();
     let notes = if v.is_feed_view() {

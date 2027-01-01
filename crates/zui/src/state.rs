@@ -2362,8 +2362,16 @@ impl PiluzViewState {
             return RowsNoted::default();
         }
         let seen_queued = self.queue_visible_rows(&rows);
-        let on_screen = rows.overlapping.clone().filter_map(|i| i.checked_sub(1));
-        let media_needed = self.note_media_on_screen(on_screen.collect());
+        // The compact list draws no message body, so it needs none of their pictures.
+        let on_screen = if self.lists_compactly() {
+            Vec::new()
+        } else {
+            rows.overlapping
+                .clone()
+                .filter_map(|i| i.checked_sub(1))
+                .collect()
+        };
+        let media_needed = self.note_media_on_screen(on_screen);
         self.reading_place = self.place_of(&rows);
         self.last_visible_rows = Some((self.messages_version, rows));
         self.visible_rows_moved = false;
@@ -2423,7 +2431,7 @@ impl PiluzViewState {
     /// 0 is the "Load older" row, so it never counts. Neither do other Accounts' messages, whose
     /// IDs would be taken for the active Account's.
     fn queue_visible_rows(&mut self, rows: &VisibleRows) -> bool {
-        if !self.auto_mark_read {
+        if !self.auto_mark_read || self.lists_compactly() {
             return false;
         }
         let full = rows.fully_visible.start.max(1)..rows.fully_visible.end.max(1);

@@ -204,10 +204,10 @@ impl PiluzViewState {
         self.close_what_asks_about_a_hidden_message();
     }
 
-    /// The compact Topic list draws no message, so a reaction picker or a delete question has
-    /// nothing to be about there.
+    /// The compact list draws no message, so a reaction picker or a delete question has nothing
+    /// to be about there.
     pub(crate) fn close_what_asks_about_a_hidden_message(&mut self) {
-        if !self.lists_topics_compactly() {
+        if !self.lists_compactly() {
             return;
         }
         self.confirm_delete = None;
