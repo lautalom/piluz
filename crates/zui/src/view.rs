@@ -1151,14 +1151,18 @@ pub(crate) fn message_row<S: HasViewState>(
                 .shrink_by(0.0)
         }))
         .child(el().key("spacer").grow(1.0))
-        .child(message_actions::<S>(p, v, m).group_opacity(
-            if selected || touch || menu_open {
-                1.0
-            } else {
-                0.0
-            },
-            1.0,
-        ));
+        .child(
+            message_actions::<S>(p, v, m)
+                .group_opacity(
+                    if selected || touch || menu_open {
+                        1.0
+                    } else {
+                        0.0
+                    },
+                    1.0,
+                )
+                .group_motion(rune::Anim::INSTANT, rune::Anim::INSTANT),
+        );
     let reactions = (!m.reactions.is_empty()).then(|| {
         row().key("reactions").flex_wrap().gap(6.0).children(
             m.reactions
@@ -1213,7 +1217,9 @@ pub(crate) fn message_row<S: HasViewState>(
     if selected {
         article
     } else {
-        article.hover(p.raised.alpha(0.35))
+        article
+            .hover(p.raised.alpha(0.35))
+            .hover_motion(rune::Anim::INSTANT, rune::Anim::INSTANT)
     }
 }
 
