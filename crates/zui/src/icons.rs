@@ -37,6 +37,16 @@ line_icon!(
     r#"<path d="M4.5 6.25L8 2.75L11.5 6.25M4.5 9.75L8 13.25L11.5 9.75"/>"#
 );
 line_icon!(
+    INFO,
+    "piluz-info",
+    r#"<circle cx="8" cy="8" r="5.75"/><path d="M8 7.5V11M8 5.25V5.26"/>"#
+);
+line_icon!(
+    LOCK,
+    "piluz-lock",
+    r#"<rect x="3.5" y="7" width="9" height="6.5" rx="1.5"/><path d="M5.5 7V5.25a2.5 2.5 0 0 1 5 0V7"/>"#
+);
+line_icon!(
     CHECK,
     "piluz-check",
     r#"<path d="M3.5 8.5L6.5 11.5L12.5 4.75"/>"#

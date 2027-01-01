@@ -14,6 +14,8 @@ Changes to Piluz are listed here. The format follows [Keep a Changelog](https://
 
 - "Change picture" and "Remove picture" now sit beside your picture and name in Settings, and move under them only when the dialog is too narrow.
 - Improved sidebar section heading typography ("Channels", "People") with 13 pt bold text, `text_muted` contrast, and a top hairline separator.
+- The first browser sign-in now reads as two steps. Step 1, marked required, asks to allow `zulip://` links, and Step 2 shows that the sign-in methods stay locked until then. Once the links are allowed, focus moves to the first method.
+- An info button next to Step 1 explains what allowing `zulip://` links does and where to undo it.
 
 ## [0.18.2] - 2027-01-01
 

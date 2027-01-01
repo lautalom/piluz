@@ -3,8 +3,8 @@
 
 use rune::{Runtime, TextEdit};
 
-use crate::a11y_tests::UPDATE_INSTALLS;
-use crate::tests::{frames, runtime, tap};
+use crate::a11y_tests::{UPDATE_INSTALLS, focused, tab_to};
+use crate::tests::{frames, runtime, settle, tap};
 use crate::{
     LoginFormState, PendingSsoCheck, PendingSsoStart, PiluzViewState, SettingsChange,
     SsoMethodItem, UpdateCheck, UpdateFrequency, UpdateInstall, UpdateMode, UpdateNotice,
@@ -121,6 +121,74 @@ fn the_opt_in_stands_out_until_the_links_are_allowed() {
     let rt = runtime(v);
     assert_eq!(shown(&rt, "sso-method-0").opacity, 1.0);
     assert_eq!(shown(&rt, "sign-in").fill, accent);
+}
+
+fn element_of(rt: &Runtime<PiluzViewState>, key: &str) -> Option<rune::ElementInfo> {
+    rt.elements()
+        .into_iter()
+        .find(|e| !e.exiting && e.path.ends_with(key))
+}
+
+#[test]
+fn the_methods_read_as_a_locked_second_step_until_the_opt_in() {
+    let mut rt = runtime(PiluzViewState::demo_login_sso());
+    let y = |rt: &Runtime<PiluzViewState>, key: &str| element_of(rt, key).map(|e| e.rect[1]);
+    for key in ["zulip-scheme/step/badge", "sso/title", "sso-locked"] {
+        assert!(y(&rt, key).is_some(), "{key}");
+    }
+    assert!(y(&rt, "zulip-scheme") < y(&rt, "sso/title"));
+    assert!(y(&rt, "sso/title") < y(&rt, "sso-locked"));
+    assert!(y(&rt, "sso-locked") < y(&rt, "sso-method-0"));
+
+    rt.state.shared.zulip_scheme.opted_in = true;
+    settle(&mut rt);
+    assert!(element_of(&rt, "sso-locked").is_none());
+    assert!(element_of(&rt, "zulip-sso-info").is_none());
+    assert!(element_of(&rt, "zulip-scheme/step/badge").is_none());
+    assert!(y(&rt, "sso/title") < y(&rt, "zulip-scheme-ready"));
+}
+
+#[test]
+fn the_info_button_toggles_the_explanation_and_escape_closes_it() {
+    let mut rt = runtime(PiluzViewState::demo_login_sso());
+    assert!(element_of(&rt, "zulip-sso-info-panel").is_none());
+    rt.click("zulip-sso-info");
+    frames(&mut rt, 1);
+    assert!(element_of(&rt, "zulip-sso-info-panel").is_some());
+    assert!(
+        crate::intent::test_support::last_url_scheme_action(&rt.state).is_none(),
+        "reading about the links allows nothing"
+    );
+    rt.click("zulip-sso-info");
+    frames(&mut rt, 1);
+    assert!(element_of(&rt, "zulip-sso-info-panel").is_none());
+
+    assert!(tab_to(&mut rt, "zulip-sso-info"), "{}", focused(&rt));
+    rt.key(rune::KeyEvent::from(rune::Key::Enter));
+    frames(&mut rt, 1);
+    assert!(element_of(&rt, "zulip-sso-info-panel").is_some());
+    rt.key(rune::KeyEvent::from(rune::Key::Escape));
+    frames(&mut rt, 1);
+    assert!(element_of(&rt, "zulip-sso-info-panel").is_none());
+    assert!(focused(&rt).ends_with("zulip-sso-info"), "{}", focused(&rt));
+    assert!(rt.state.login.open, "Escape closed only the explanation");
+}
+
+#[test]
+fn focus_moves_to_the_methods_once_the_pressed_opt_in_succeeds() {
+    let mut rt = runtime(PiluzViewState::demo_login_sso());
+    assert!(tab_to(&mut rt, "zulip-sso-opt-in"), "{}", focused(&rt));
+    rt.key(rune::KeyEvent::from(rune::Key::Enter));
+    frames(&mut rt, 1);
+    rt.state.shared.zulip_scheme.opted_in = true;
+    settle(&mut rt);
+    assert!(focused(&rt).ends_with("sso-method-0"), "{}", focused(&rt));
+
+    // Allowed somewhere else, such as in Settings, the form does not take focus.
+    let mut rt = runtime(PiluzViewState::demo_login_sso());
+    rt.state.shared.zulip_scheme.opted_in = true;
+    settle(&mut rt);
+    assert!(!focused(&rt).contains("sso-method"), "{}", focused(&rt));
 }
 
 /// The icons the frame draws under the login form's buttons, by button.

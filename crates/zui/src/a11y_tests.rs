@@ -192,6 +192,10 @@ fn login_form_states_pass_the_audit() {
 
     assert_clean("login SSO", PiluzViewState::demo_login_sso());
 
+    let mut explained = PiluzViewState::demo_login_sso();
+    explained.login.sso_info_open = true;
+    assert_clean("login SSO explained", explained);
+
     let mut sso_error = PiluzViewState::demo_login_sso();
     sso_error.login.sso_error = Some("The server did not answer.".to_owned());
     sso_error.shared.zulip_scheme.status = Some("Another app still owns zulip:// links.".into());
@@ -594,6 +598,11 @@ fn assert_translated_states(locale: &str) {
     let states = [
         ("demo_live", PiluzViewState::demo_live()),
         ("login SSO", PiluzViewState::demo_login_sso()),
+        ("login SSO explained", {
+            let mut v = PiluzViewState::demo_login_sso();
+            v.login.sso_info_open = true;
+            v
+        }),
         ("login SSO allowed", {
             let mut v = PiluzViewState::demo_login_sso();
             v.shared.zulip_scheme.opted_in = true;
