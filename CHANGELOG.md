@@ -4,6 +4,10 @@ Changes to Piluz are listed here. The format follows [Keep a Changelog](https://
 
 ## [Unreleased]
 
+### Added
+
+- Choose whether others see you as online or invisible in an Organization, and set, edit, or clear your status with a text and an emoji. Both are in Settings under Account and in a dialog opened from the new last row of the sidebar, which shows your current status. Changes made in other Zulip clients show up at once.
+
 ## [0.18.2] - 2027-01-01
 
 ### Changed

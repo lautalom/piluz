@@ -7,7 +7,8 @@ use std::fmt;
 
 use rune::{El, FileDialogOptions, Tx, col, row, text};
 use zmodel::{
-    AccountId, AccountState, AvatarError, AvatarUpdateState, ConnectionState, UiAction, UserId,
+    AccountId, AccountState, AvatarError, AvatarUpdateState, ConnectionState, OwnUpdateState,
+    UiAction, UserId, UserStatus,
 };
 
 use crate::composer::small_button;
@@ -36,6 +37,13 @@ pub struct ProfileView {
     pub changes_disabled: bool,
     pub update: AvatarUpdateState,
     pub max_picture_mib: u64,
+    /// Others can see when the user is online. `false` is invisible.
+    pub presence_enabled: bool,
+    /// The Organization shows nobody's presence.
+    pub presence_disabled: bool,
+    pub presence_update: OwnUpdateState<bool>,
+    pub status: UserStatus,
+    pub status_update: OwnUpdateState<UserStatus>,
 }
 
 impl fmt::Debug for ProfileView {
@@ -47,6 +55,11 @@ impl fmt::Debug for ProfileView {
             .field("has_custom_picture", &self.has_custom_picture)
             .field("changes_disabled", &self.changes_disabled)
             .field("update", &self.update)
+            .field("presence_enabled", &self.presence_enabled)
+            .field("presence_disabled", &self.presence_disabled)
+            .field("presence_update", &self.presence_update)
+            .field("status", &self.status)
+            .field("status_update", &self.status_update)
             .finish_non_exhaustive()
     }
 }
@@ -68,6 +81,11 @@ impl PiluzViewState {
             changes_disabled: acct.avatar_changes_disabled,
             update: acct.avatar_update_state.clone(),
             max_picture_mib: acct.max_avatar_file_size_mib,
+            presence_enabled: acct.user_presence_enabled,
+            presence_disabled: acct.presence_disabled,
+            presence_update: acct.presence_update.clone(),
+            status: acct.own_status.clone(),
+            status_update: acct.status_update.clone(),
         }
     }
 }

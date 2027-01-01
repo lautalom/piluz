@@ -51,6 +51,8 @@ pub enum ActiveOverlay {
     ShortcutsHelp,
     ImageViewer(ImageViewerState),
     McpPanel(McpPanelState),
+    /// The dialog for the user's own presence and status.
+    OwnStatus,
 }
 
 /// An uploaded image shown over the window.
@@ -86,6 +88,7 @@ impl ActiveOverlay {
                 | Self::DmPicker(_)
                 | Self::ChannelBrowser(_)
                 | Self::ImageViewer(_)
+                | Self::OwnStatus
         )
     }
 
@@ -99,6 +102,7 @@ impl ActiveOverlay {
                 | Self::Settings(_)
                 | Self::ImageViewer(_)
                 | Self::McpPanel(_)
+                | Self::OwnStatus
         )
     }
 }
@@ -151,6 +155,7 @@ impl PiluzViewState {
     /// Opens Settings at the last visited section, closing any open sub-menu.
     pub fn open_settings(&mut self) {
         let section = self.last_settings_section;
+        self.restart_status_editor();
         self.open_overlay(ActiveOverlay::Settings(SettingsOverlay {
             section,
             menu: None,

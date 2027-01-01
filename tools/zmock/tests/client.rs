@@ -3754,3 +3754,47 @@ async fn different_or_missing_idempotency_keys_send_again_and_bad_ones_are_refus
     s.shutdown().await;
     Ok(())
 }
+
+#[tokio::test]
+async fn presence_setting_and_status_change_as_on_zulip() -> TestResult {
+    let s = server(FEATURE_LEVEL_13_5).await?;
+    let c = client(&s)?;
+    let (queue, last) = register_queue(&c).await?;
+    c.set_presence_enabled(false).await?;
+    let status = zapi::UserStatusDto {
+        status_text: "Commuting".to_owned(),
+        emoji_name: "bus".to_owned(),
+        emoji_code: "1f68c".to_owned(),
+        reaction_type: "unicode_emoji".to_owned(),
+    };
+    c.update_user_status(&status).await?;
+    let events = c.get_events(&queue, last, POLL).await?.events;
+    let [
+        ZulipEvent::UserSettings(setting),
+        ZulipEvent::UserStatus(changed),
+    ] = &events.iter().map(|e| &e.event).collect::<Vec<_>>()[..]
+    else {
+        return Err(format!("{events:?}").into());
+    };
+    assert_eq!(setting.parse_user_settings_presence_enabled(), Some(false));
+    let changed = changed.parse_user_status(|_| zapi::UserStatusDto::default());
+    let me = MockConfig::default().user_id;
+    assert_eq!(changed, Some((me, status.clone())));
+
+    let reg = c.register(&RegisterRequest::default()).await?;
+    let hidden = reg.user_settings.and_then(|s| s.presence_enabled);
+    assert_eq!(hidden, Some(false));
+    let statuses = reg.user_status.ok_or("no statuses")?;
+    assert_eq!(statuses.get(&me.to_string()), Some(&status));
+
+    // Reports of an invisible user say nothing about them.
+    let answer = c.update_presence(&presence_request(None)).await?;
+    assert!(!presence_ids(&answer).contains(&me.to_string().as_str()));
+
+    c.update_user_status(&zapi::UserStatusDto::default())
+        .await?;
+    let reg = c.register(&RegisterRequest::default()).await?;
+    assert_eq!(reg.user_status, None);
+    s.shutdown().await;
+    Ok(())
+}

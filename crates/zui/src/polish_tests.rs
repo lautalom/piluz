@@ -60,7 +60,7 @@ fn has(rt: &Window, suffix: &str) -> bool {
 }
 
 /// Whether the control named `label` is checked, in the tree assistive technology reads.
-fn checked(rt: &Window, label: &str) -> bool {
+pub(crate) fn checked(rt: &Window, label: &str) -> bool {
     let tree = rt.accessibility_tree();
     let named = |n: &&(_, rune::a11y::Node)| n.1.label() == Some(label);
     let Some((_, node)) = tree.nodes.iter().find(named) else {

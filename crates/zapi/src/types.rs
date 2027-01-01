@@ -243,6 +243,7 @@ impl RegisterRequest {
                 "presence",
                 "realm",
                 "user_settings",
+                "user_status",
                 "restart",
             ]),
             fetch_event_types: owned(&[
@@ -253,6 +254,7 @@ impl RegisterRequest {
                 "subscription",
                 "user_topic",
                 "user_settings",
+                "user_status",
                 "presence",
                 "update_message_flags",
                 "starred_messages",
@@ -401,6 +403,10 @@ pub struct RegisterResponse {
     /// The user's own settings. Sent with the `user_settings` event type.
     #[serde(default, deserialize_with = "lenient")]
     pub user_settings: Option<UserSettingsDto>,
+    /// The statuses users set, keyed by user ID as a decimal string. Users without one are left
+    /// out, and so are entries that do not parse. Sent with the `user_status` event type.
+    #[serde(default, deserialize_with = "lenient_map")]
+    pub user_status: Option<BTreeMap<String, UserStatusDto>>,
 }
 
 /// The fields of `user_settings` in `/register` that Piluz reads.
@@ -450,7 +456,56 @@ impl fmt::Debug for RegisterResponse {
             realm_icon_source,
             realm_avatar_changes_disabled,
             user_settings,
+            user_status => "user_status_len": user_status.as_ref().map(BTreeMap::len),
         })
+    }
+}
+
+/// A user's status: a short text, an emoji, or both. A part that is not set is empty. Comes from
+/// `user_status` in `/register` and in events, and [`UserStatusDto::to_form`] is the body of
+/// `POST /users/me/status`. `Debug` prints the length of the text and whether there is an emoji.
+#[derive(Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct UserStatusDto {
+    /// At most [`MAX_STATUS_TEXT_CHARS`] code points.
+    #[serde(default, deserialize_with = "lenient_or_default")]
+    pub status_text: String,
+    #[serde(default, deserialize_with = "lenient_or_default")]
+    pub emoji_name: String,
+    #[serde(default, deserialize_with = "lenient_or_default")]
+    pub emoji_code: String,
+    /// `unicode_emoji`, `realm_emoji`, or `zulip_extra_emoji`.
+    #[serde(default, deserialize_with = "lenient_or_default")]
+    pub reaction_type: String,
+}
+
+/// The longest status text the server takes, in Unicode code points.
+pub const MAX_STATUS_TEXT_CHARS: usize = 60;
+
+impl UserStatusDto {
+    /// Form fields that replace the whole status. The server clears a part sent as an empty string,
+    /// but refuses an empty `emoji_code` or `reaction_type`, which it can look up by the name.
+    pub fn to_form(&self) -> Vec<(&'static str, &str)> {
+        let mut form = vec![
+            ("status_text", self.status_text.as_str()),
+            ("emoji_name", self.emoji_name.as_str()),
+        ];
+        if !self.emoji_name.is_empty() {
+            let details = [
+                ("emoji_code", self.emoji_code.as_str()),
+                ("reaction_type", self.reaction_type.as_str()),
+            ];
+            form.extend(details.into_iter().filter(|(_, value)| !value.is_empty()));
+        }
+        form
+    }
+}
+
+impl fmt::Debug for UserStatusDto {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("UserStatusDto")
+            .field("status_text_len", &self.status_text.len())
+            .field("has_emoji", &!self.emoji_name.is_empty())
+            .finish_non_exhaustive()
     }
 }
 
@@ -1404,10 +1459,10 @@ fn loggable_event_type(event_type: Option<&str>) -> String {
 /// Generic body for event types Piluz does not model field by field yet.
 ///
 /// [`RawEvent::parse_realm_user`], [`RawEvent::parse_stream`], [`RawEvent::parse_presence`],
-/// [`RawEvent::parse_realm_icon`], [`RawEvent::parse_realm_avatar_changes_disabled`], and
-/// [`RawEvent::parse_user_settings_presence_enabled`] read the bodies of
-/// [`ZulipEvent::RealmUser`], [`ZulipEvent::Stream`], [`ZulipEvent::Presence`],
-/// [`ZulipEvent::Realm`], and [`ZulipEvent::UserSettings`].
+/// [`RawEvent::parse_realm_icon`], [`RawEvent::parse_realm_avatar_changes_disabled`],
+/// [`RawEvent::parse_user_settings_presence_enabled`], and [`RawEvent::parse_user_status`] read the
+/// bodies of [`ZulipEvent::RealmUser`], [`ZulipEvent::Stream`], [`ZulipEvent::Presence`],
+/// [`ZulipEvent::Realm`], [`ZulipEvent::UserSettings`], and [`ZulipEvent::UserStatus`].
 #[derive(Clone, Default, PartialEq, Serialize, Deserialize)]
 pub struct RawEvent {
     #[serde(default)]
@@ -1676,6 +1731,27 @@ impl RawEvent {
         let is_presence = self.op.as_deref() == Some("update")
             && self.fields.get("property").and_then(Value::as_str) == Some("presence_enabled");
         self.fields.get("value").filter(|_| is_presence)?.as_bool()
+    }
+
+    /// Reads this as the body of a `user_status` event: whose status it is, and the status with the
+    /// parts the event names replaced in `current`. An event leaves out what did not change, and
+    /// from older servers it can be about `away` alone. `None` without a user ID.
+    pub fn parse_user_status(
+        &self,
+        current: impl FnOnce(u64) -> UserStatusDto,
+    ) -> Option<(u64, UserStatusDto)> {
+        let user_id = self.fields.get("user_id")?.as_u64()?;
+        let mut status = current(user_id);
+        let text = |key: &str| self.fields.get(key)?.as_str().map(str::to_owned);
+        if let Some(status_text) = text("status_text") {
+            status.status_text = status_text;
+        }
+        if let Some(emoji_name) = text("emoji_name") {
+            status.emoji_name = emoji_name;
+            status.emoji_code = text("emoji_code").unwrap_or_default();
+            status.reaction_type = text("reaction_type").unwrap_or_default();
+        }
+        Some((user_id, status))
     }
 
     /// Reads this as the body of a `stream` event. `None` for an unknown `op` or missing fields.
@@ -3038,6 +3114,93 @@ mod tests {
     }
 
     #[test]
+    fn a_status_form_replaces_text_and_emoji() {
+        let form = |status: &UserStatusDto| {
+            let pairs = status
+                .to_form()
+                .into_iter()
+                .map(|(k, v)| format!("{k}={v}"));
+            pairs.collect::<Vec<_>>().join("&")
+        };
+        let mut status = UserStatusDto::default();
+        // Empty strings clear both.
+        assert_eq!(form(&status), "status_text=&emoji_name=");
+        status.status_text = "Commuting".to_owned();
+        status.emoji_name = "bus".to_owned();
+        assert_eq!(form(&status), "status_text=Commuting&emoji_name=bus");
+        status.emoji_code = "1f68c".to_owned();
+        status.reaction_type = "unicode_emoji".to_owned();
+        assert_eq!(
+            form(&status),
+            "status_text=Commuting&emoji_name=bus&emoji_code=1f68c&reaction_type=unicode_emoji"
+        );
+    }
+
+    #[test]
+    fn register_statuses_parse_and_stay_out_of_debug() -> Result<(), serde_json::Error> {
+        let parse = |statuses: Value| {
+            serde_json::from_value::<RegisterResponse>(serde_json::json!({
+                "last_event_id": -1, "user_status": statuses
+            }))
+        };
+        let reg = parse(serde_json::json!({
+            "9": {"status_text": "secret plans", "emoji_name": "car", "emoji_code": "1f697",
+                  "reaction_type": "unicode_emoji"},
+            "8": {"away": true},
+            "7": {"status_text": 5},
+            "6": "broken",
+        }))?;
+        let debug = format!("{reg:?}");
+        assert!(debug.contains("user_status_len: Some(3)"), "{debug}");
+        assert!(!debug.contains("secret plans"), "{debug}");
+        let statuses = reg.user_status.unwrap_or_default();
+        let text = |id: &str| statuses.get(id).map(|s| s.status_text.as_str());
+        assert_eq!(text("9"), Some("secret plans"));
+        assert_eq!(
+            (text("8"), text("7"), text("6")),
+            (Some(""), Some(""), None)
+        );
+        for not_a_map in [serde_json::json!([]), serde_json::json!(null)] {
+            assert_eq!(parse(not_a_map)?.user_status, None);
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn a_status_event_keeps_the_parts_it_leaves_out() -> Result<(), serde_json::Error> {
+        let current = UserStatusDto {
+            status_text: "lunch".to_owned(),
+            emoji_name: "pizza".to_owned(),
+            emoji_code: "1f355".to_owned(),
+            reaction_type: "unicode_emoji".to_owned(),
+        };
+        let parse = |mut event: Value| {
+            event["id"] = serde_json::json!(1);
+            event["type"] = serde_json::json!("user_status");
+            serde_json::from_value::<ZulipEvent>(event).map(|event| match event {
+                ZulipEvent::UserStatus(raw) => raw.parse_user_status(|_| current.clone()),
+                _ => None,
+            })
+        };
+        let text = parse(serde_json::json!({"user_id": 9, "status_text": "back"}))?;
+        let expected = UserStatusDto {
+            status_text: "back".to_owned(),
+            ..current.clone()
+        };
+        assert_eq!(text, Some((9, expected)));
+        let no_emoji = parse(serde_json::json!({"user_id": 9, "emoji_name": ""}))?;
+        let expected = UserStatusDto {
+            status_text: "lunch".to_owned(),
+            ..UserStatusDto::default()
+        };
+        assert_eq!(no_emoji, Some((9, expected)));
+        let away = parse(serde_json::json!({"user_id": 9, "away": true}))?;
+        assert_eq!(away, Some((9, current.clone())));
+        assert_eq!(parse(serde_json::json!({"status_text": "x"}))?, None);
+        Ok(())
+    }
+
+    #[test]
     fn only_a_presence_enabled_update_with_a_boolean_is_read() -> Result<(), serde_json::Error> {
         let read = |event: Value| {
             serde_json::from_value::<ZulipEventEnvelope>(event).map(|e| match e.event {
@@ -3338,6 +3501,7 @@ mod tests {
         assert!(events.contains(&"message".to_owned()));
         assert!(events.contains(&"presence".to_owned()));
         assert!(events.contains(&"user_settings".to_owned()));
+        assert!(events.contains(&"user_status".to_owned()));
         assert!(events.contains(&"restart".to_owned()));
         assert!(!events.contains(&"alert_words".to_owned()));
         assert!(!events.contains(&"drafts".to_owned()));

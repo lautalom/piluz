@@ -87,6 +87,8 @@ pub(crate) struct State {
     /// The newest update ID in `presence`; 0 before the first report.
     presence_last_update_id: i64,
     pub presence_requests: Vec<PresenceRequest>,
+    /// The users who set a status.
+    user_statuses: BTreeMap<u64, zapi::UserStatusDto>,
     pub send_requests: Vec<SendRequest>,
     /// The status and body that `POST /messages` answered each `Idempotency-Key` with.
     idempotent_answers: HashMap<String, (u16, Vec<u8>)>,
@@ -293,6 +295,7 @@ impl State {
             presence: BTreeMap::new(),
             presence_last_update_id: 0,
             presence_requests: Vec::new(),
+            user_statuses: BTreeMap::new(),
             send_requests: Vec::new(),
             idempotent_answers: HashMap::new(),
             uploaded_avatar: None,
@@ -566,6 +569,26 @@ impl State {
         }));
     }
 
+    pub fn user_status(&self, user_id: u64) -> zapi::UserStatusDto {
+        self.user_statuses
+            .get(&user_id)
+            .cloned()
+            .unwrap_or_default()
+    }
+
+    /// Replaces the status of `user_id` and queues `user_status`.
+    pub fn set_user_status(&mut self, user_id: u64, status: zapi::UserStatusDto) {
+        let mut event = json!(status);
+        event["type"] = json!("user_status");
+        event["user_id"] = json!(user_id);
+        if status == zapi::UserStatusDto::default() {
+            self.user_statuses.remove(&user_id);
+        } else {
+            self.user_statuses.insert(user_id, status);
+        }
+        self.broadcast(&event);
+    }
+
     /// `presences` reported after `last_update_id`, keyed by user ID.
     fn presences_since(&self, last_update_id: i64) -> Value {
         self.presence
@@ -614,6 +637,9 @@ impl State {
                 "presence_enabled".to_owned(),
                 json!(config.user_presence_enabled),
             );
+        }
+        if !self.user_statuses.is_empty() {
+            register.insert("user_status".to_owned(), json!(self.user_statuses));
         }
         if !self.presence.is_empty() {
             register.insert("presences".to_owned(), self.presences_since(-1));
@@ -1392,6 +1418,8 @@ impl Shared {
                     ("POST", "/api/v1/messages/flags/narrow") => self.update_flags_for_narrow(req),
                     ("POST", "/api/v1/typing") => self.typing(req),
                     ("POST", "/api/v1/users/me/presence") => self.update_presence(req),
+                    ("PATCH", "/api/v1/settings") => self.update_settings(req),
+                    ("POST", "/api/v1/users/me/status") => self.update_status(req),
                     ("POST", "/api/v1/user_topics") => self.user_topic(req),
                     ("POST", "/api/v1/users/me/subscriptions") => self.subscribe(req),
                     ("DELETE", "/api/v1/users/me/subscriptions") => self.unsubscribe(req),
@@ -1523,8 +1551,59 @@ impl Shared {
         ok_json(body)
     }
 
-    /// `POST /users/me/presence`: records the mock user's status and returns the presences
-    /// reported after `last_update_id`, their own included. Queues no event.
+    /// `PATCH /settings`, for `presence_enabled` only.
+    fn update_settings(&self, req: &Request) -> Response {
+        let enabled = match req.param("presence_enabled").as_deref() {
+            Some("true") => true,
+            Some("false") => false,
+            _ => {
+                let msg = "Missing or invalid 'presence_enabled'";
+                return error_json(400, "BAD_REQUEST", msg);
+            }
+        };
+        self.lock().set_user_presence_enabled(enabled);
+        self.notify();
+        ok_json(json!({}))
+    }
+
+    /// `POST /users/me/status`. As on Zulip, a parameter that is not sent keeps its value, and an
+    /// empty `emoji_name` clears the emoji.
+    fn update_status(&self, req: &Request) -> Response {
+        let (text, emoji_name) = (req.param("status_text"), req.param("emoji_name"));
+        if text.is_none() && emoji_name.is_none() {
+            return error_json(400, "BAD_REQUEST", "Client did not pass any new values.");
+        }
+        let text = text.map(|t| t.trim().to_owned());
+        if (text.as_ref()).is_some_and(|t| t.chars().count() > zapi::MAX_STATUS_TEXT_CHARS) {
+            let msg = "status_text is too long (limit: 60 characters)";
+            return error_json(400, "BAD_REQUEST", msg);
+        }
+        let mut st = self.lock();
+        let me = st.config.user_id;
+        let mut status = st.user_status(me);
+        if let Some(text) = text {
+            status.status_text = text;
+        }
+        if let Some(name) = emoji_name {
+            let detail = |key: &str| {
+                let sent = req.param(key).filter(|_| !name.is_empty());
+                sent.unwrap_or_default()
+            };
+            status.emoji_code = detail("emoji_code");
+            status.reaction_type = detail("reaction_type");
+            if !name.is_empty() && status.emoji_code.is_empty() {
+                return error_json(400, "BAD_REQUEST", "Invalid emoji code.");
+            }
+            status.emoji_name = name;
+        }
+        st.set_user_status(me, status);
+        drop(st);
+        self.notify();
+        ok_json(json!({}))
+    }
+
+    /// `POST /users/me/presence`: records the mock user's status, unless they are invisible, and
+    /// returns the presences reported after `last_update_id`, their own included. Queues no event.
     fn update_presence(&self, req: &Request) -> Response {
         let flag = |name: &str| req.param(name).as_deref() == Some("true");
         let status = req.param("status").unwrap_or_default();
@@ -1553,7 +1632,9 @@ impl Shared {
         if active {
             presence.active_timestamp = now;
         }
-        st.set_presence(me, presence);
+        if st.config.user_presence_enabled {
+            st.set_presence(me, presence);
+        }
         if ping_only {
             return ok_json(json!({}));
         }

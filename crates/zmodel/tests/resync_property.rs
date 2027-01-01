@@ -342,6 +342,7 @@ impl ReferenceServer {
             realm_presence_disabled: None,
             realm_avatar_changes_disabled: None,
             presences: None,
+            user_status: None,
             presence_last_update_id: None,
             server_timestamp: None,
             realm_icon_url: None,

@@ -604,3 +604,21 @@ async fn planned_replacement_respects_presence_retry_after_holdback() -> TestRes
     );
     s.stop().await
 }
+
+#[tokio::test]
+async fn an_invisible_user_still_learns_who_is_around() -> TestResult {
+    let mut s = Session::start(often(), |server| {
+        server.set_user_presence_enabled(false);
+    })
+    .await?;
+    s.server.set_presence(FRIEND, seen_at(100));
+    let friend_seen = |s: &SyncSignal| {
+        let answer = match s {
+            SyncSignal::PresenceUpdated { response } => response,
+            _ => return false,
+        };
+        answer.presences.contains_key(&FRIEND.to_string())
+    };
+    s.wait_for(1, friend_seen).await?;
+    s.stop().await
+}

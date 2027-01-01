@@ -19,6 +19,7 @@ use crate::icons::{CHECK, CHEVRON_DOWN};
 use crate::intent::{HostIntent, UpdateIntent};
 use crate::menu::{focus_step, menu_step, menu_text_item};
 use crate::overlay::SettingsMenu;
+use crate::own_status::own_status_sections;
 use crate::profile::picture;
 use crate::shortcuts::{handle_global_chord, layer_key, settings_chord};
 use crate::state::{
@@ -431,7 +432,7 @@ fn switch_row(p: &Palette, key: &'static str, label: &'static str, hint: &str, o
 }
 
 /// One of several values to pick.
-fn choice(p: &Palette, key: String, name: &'static str, on: bool) -> El {
+pub(crate) fn choice(p: &Palette, key: String, name: &'static str, on: bool) -> El {
     el().key(key)
         .role("radio")
         .label(name)
@@ -457,7 +458,7 @@ fn choice(p: &Palette, key: String, name: &'static str, on: bool) -> El {
 }
 
 /// A row of [`choice`]s under the accessible name `label`.
-fn choices(key: &'static str, label: &'static str) -> El {
+pub(crate) fn choices(key: &'static str, label: &'static str) -> El {
     row()
         .key(key)
         .role("radiogroup")
@@ -1727,8 +1728,11 @@ pub(crate) fn settings_dialog<S: HasViewState>(p: &Palette, v: &PiluzViewState) 
     let groups = match shown {
         SettingsSection::Account => {
             let me = v.profile.as_ref().filter(|me| me.user_id.is_some());
-            me.map(|me| picture::<S>(p, v, me))
-                .into_iter()
+            me.into_iter()
+                .flat_map(|me| {
+                    let status = own_status_sections::<S>(p, v, me);
+                    [picture::<S>(p, v, me)].into_iter().chain(status)
+                })
                 .chain([links::<S>(p, v)])
                 .collect()
         }

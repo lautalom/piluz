@@ -16,7 +16,8 @@ use zapi::{
 
 use crate::{
     ActiveView, AllOrgSearch, AvatarError, ChannelId, ConversationKey, DeleteFailure, DraftKey,
-    MessageId, RedactedDraftKey, SendFailure, SentLookup, TopicSummary, VisibilityPolicy,
+    MessageId, OwnUpdateError, RedactedDraftKey, SendFailure, SentLookup, TopicSummary, UserStatus,
+    VisibilityPolicy,
 };
 
 /// Prints a Conversation as IDs, without its Topic name.
@@ -128,6 +129,10 @@ pub enum AccountRequest {
     },
     /// `DELETE /users/me/avatar`.
     ResetAvatar,
+    /// `PATCH /settings` for `presence_enabled`.
+    SetPresenceEnabled { enabled: bool },
+    /// `POST /users/me/status`.
+    SetStatus { status: UserStatus },
     /// `POST /typing`. Fire-and-forget; failures are only logged.
     SetTyping { request: TypingRequest },
     /// `POST /messages/flags`.
@@ -274,6 +279,14 @@ impl AccountRequest {
             Self::ResetAvatar => AccountResponse::AvatarUpdated {
                 result: Err(AvatarError::Request(error)),
             },
+            Self::SetPresenceEnabled { enabled } => AccountResponse::PresenceEnabledUpdated {
+                enabled: *enabled,
+                result: Err(OwnUpdateError::Request(error)),
+            },
+            Self::SetStatus { status } => AccountResponse::StatusUpdated {
+                status: status.clone(),
+                result: Err(OwnUpdateError::Request(error)),
+            },
             Self::SetTyping { .. } => return None,
             Self::MarkFlags {
                 message_ids,
@@ -354,10 +367,25 @@ impl AccountRequest {
         fetch_error: &str,
         write_error: &str,
     ) -> Option<AccountResponse> {
-        if matches!(self, Self::ResetAvatar) {
-            return Some(AccountResponse::AvatarUpdated {
-                result: Err(AvatarError::Offline),
-            });
+        match self {
+            Self::ResetAvatar => {
+                return Some(AccountResponse::AvatarUpdated {
+                    result: Err(AvatarError::Offline),
+                });
+            }
+            Self::SetPresenceEnabled { enabled } => {
+                return Some(AccountResponse::PresenceEnabledUpdated {
+                    enabled: *enabled,
+                    result: Err(OwnUpdateError::Offline),
+                });
+            }
+            Self::SetStatus { status } => {
+                return Some(AccountResponse::StatusUpdated {
+                    status: status.clone(),
+                    result: Err(OwnUpdateError::Offline),
+                });
+            }
+            _ => {}
         }
         let error = if self.is_read() {
             fetch_error
@@ -467,6 +495,13 @@ impl fmt::Debug for AccountRequest {
                 .field("emoji_name", &request.emoji_name)
                 .finish_non_exhaustive(),
             Self::ResetAvatar => f.write_str("ResetAvatar"),
+            Self::SetPresenceEnabled { enabled } => f
+                .debug_struct("SetPresenceEnabled")
+                .field("enabled", enabled)
+                .finish(),
+            Self::SetStatus { status } => {
+                f.debug_struct("SetStatus").field("status", status).finish()
+            }
             Self::SetTyping { request } => f
                 .debug_struct("SetTyping")
                 .field("op", &request.op)
@@ -655,6 +690,16 @@ pub enum AccountResponse {
     AvatarUpdated {
         result: Result<Option<String>, AvatarError>,
     },
+    /// The answer to [`AccountRequest::SetPresenceEnabled`], with the value it asked for.
+    PresenceEnabledUpdated {
+        enabled: bool,
+        result: Result<(), OwnUpdateError>,
+    },
+    /// The answer to [`AccountRequest::SetStatus`], with the status it asked for.
+    StatusUpdated {
+        status: UserStatus,
+        result: Result<(), OwnUpdateError>,
+    },
     FlagsUpdated {
         message_ids: Vec<MessageId>,
         op: FlagOp,
@@ -838,6 +883,16 @@ impl fmt::Debug for AccountResponse {
                 .debug_struct("AvatarUpdated")
                 .field("has_avatar", &result.as_ref().map(Option::is_some))
                 .finish(),
+            Self::PresenceEnabledUpdated { enabled, result } => f
+                .debug_struct("PresenceEnabledUpdated")
+                .field("enabled", enabled)
+                .field("result", result)
+                .finish(),
+            Self::StatusUpdated { status, result } => f
+                .debug_struct("StatusUpdated")
+                .field("status", status)
+                .field("result", result)
+                .finish(),
             Self::FlagsUpdated {
                 message_ids,
                 op,
@@ -1016,6 +1071,26 @@ mod tests {
             AccountRequest::ResetAvatar.into_offline_failure("fetch", "write"),
             Some(AccountResponse::AvatarUpdated {
                 result: Err(AvatarError::Offline),
+            })
+        );
+
+        let hide = AccountRequest::SetPresenceEnabled { enabled: false };
+        let status = AccountRequest::SetStatus {
+            status: UserStatus::default(),
+        };
+        assert!(!hide.is_read() && !status.is_read());
+        assert_eq!(
+            hide.into_offline_failure("fetch", "write"),
+            Some(AccountResponse::PresenceEnabledUpdated {
+                enabled: false,
+                result: Err(OwnUpdateError::Offline),
+            })
+        );
+        assert_eq!(
+            status.into_failure("cut".to_owned(), true),
+            Some(AccountResponse::StatusUpdated {
+                status: UserStatus::default(),
+                result: Err(OwnUpdateError::Request("cut".to_owned())),
             })
         );
     }

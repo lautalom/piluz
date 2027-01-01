@@ -39,6 +39,9 @@ mod menu;
 mod message_menu;
 mod org_switcher;
 mod overlay;
+mod own_status;
+#[cfg(test)]
+mod own_status_tests;
 mod pane_resize;
 mod profile;
 mod render_doc;

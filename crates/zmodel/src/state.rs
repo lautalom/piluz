@@ -7,7 +7,7 @@ use std::sync::Arc;
 use serde::{Deserialize, Serialize};
 use zapi::{
     DisplayRecipient, MessageDto, ReactionDto, RealmEmojiDto, RegisterResponse, SubmessageDto,
-    SubscriptionDto, UserDto, UserPresenceDto,
+    SubscriptionDto, UserDto, UserPresenceDto, UserStatusDto,
 };
 use zrender::RenderDoc;
 
@@ -429,6 +429,111 @@ pub enum AvatarUpdateState {
     Updating,
     /// Stays until the next change starts.
     Failed(AvatarError),
+}
+
+/// A user's status: a short text, an emoji, or both. The default is no status. `Debug` prints the
+/// length of the text and whether there is an emoji.
+#[derive(Clone, Default, PartialEq, Eq)]
+pub struct UserStatus {
+    pub text: String,
+    pub emoji: Option<StatusEmoji>,
+}
+
+/// The emoji of a [`UserStatus`], in Zulip's terms. `Debug` prints nothing of it.
+#[derive(Clone, PartialEq, Eq)]
+pub struct StatusEmoji {
+    pub name: String,
+    pub code: String,
+    /// `unicode_emoji`, `realm_emoji`, or `zulip_extra_emoji`.
+    pub reaction_type: String,
+}
+
+impl UserStatus {
+    pub fn is_empty(&self) -> bool {
+        self.text.is_empty() && self.emoji.is_none()
+    }
+}
+
+impl fmt::Debug for UserStatus {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("UserStatus")
+            .field("text_len", &self.text.len())
+            .field("has_emoji", &self.emoji.is_some())
+            .finish()
+    }
+}
+
+impl fmt::Debug for StatusEmoji {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("StatusEmoji(..)")
+    }
+}
+
+impl From<UserStatusDto> for UserStatus {
+    fn from(dto: UserStatusDto) -> Self {
+        Self {
+            text: dto.status_text,
+            emoji: (!dto.emoji_name.is_empty()).then_some(StatusEmoji {
+                name: dto.emoji_name,
+                code: dto.emoji_code,
+                reaction_type: dto.reaction_type,
+            }),
+        }
+    }
+}
+
+impl From<UserStatus> for UserStatusDto {
+    fn from(status: UserStatus) -> Self {
+        let (emoji_name, emoji_code, reaction_type) = status
+            .emoji
+            .map(|e| (e.name, e.code, e.reaction_type))
+            .unwrap_or_default();
+        Self {
+            status_text: status.text,
+            emoji_name,
+            emoji_code,
+            reaction_type,
+        }
+    }
+}
+
+/// State of the last change to something the user shows others about themselves: whether they are
+/// online, or their status. The value in [`AccountState`] stays the server's until it accepts the
+/// change, so that nobody is told they are invisible while others still see them.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub enum OwnUpdateState<T> {
+    #[default]
+    Idle,
+    /// The server was asked for this value.
+    Updating(T),
+    /// Stays until the next change starts, or the server names the value.
+    Failed(OwnUpdateError),
+}
+
+/// Why the change did not happen. The views word it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum OwnUpdateError {
+    /// There is no connection to the server.
+    Offline,
+    /// The request failed. The text has nothing of the status in it.
+    Request(String),
+}
+
+impl<T: PartialEq> OwnUpdateState<T> {
+    /// Applies the answer to the request for `asked` to `value`. It changes nothing when the
+    /// server has named the value since: that is newer than the request, even one whose answer was
+    /// lost.
+    pub(crate) fn finish(&mut self, value: &mut T, asked: T, result: Result<(), OwnUpdateError>) {
+        let waiting = matches!(self, Self::Updating(v) if *v == asked);
+        match result {
+            Ok(()) if waiting => {
+                *value = asked;
+                *self = Self::Idle;
+            }
+            Err(error) if waiting => *self = Self::Failed(error),
+            Ok(()) | Err(_) => {}
+        }
+    }
 }
 
 /// Why the profile picture did not change. The views word it.
@@ -1248,6 +1353,12 @@ pub struct AccountState {
     /// The user shows others when they are around: `user_settings.presence_enabled`, true until
     /// the server says otherwise.
     pub user_presence_enabled: bool,
+    /// The last change to `user_presence_enabled` from here.
+    pub presence_update: OwnUpdateState<bool>,
+    /// The current user's own status. Not cached, so it is empty until the first registration.
+    pub own_status: UserStatus,
+    /// The last change to `own_status` from here.
+    pub status_update: OwnUpdateState<UserStatus>,
     /// The server's clock, in seconds since the epoch, minus `AppState::now_ms / 1000`, as of the
     /// last presence data that named the server's time. [`AppState::now_ms`] counts from the start
     /// of the app, so this is about the epoch time of that start. `None` until the server has
@@ -1351,6 +1462,9 @@ impl fmt::Debug for AccountState {
             presence_offline_threshold_secs,
             presence_disabled,
             user_presence_enabled,
+            presence_update,
+            own_status,
+            status_update,
             server_clock_offset_secs,
         })
     }
@@ -1435,6 +1549,9 @@ impl AccountState {
             presence_offline_threshold_secs: DEFAULT_PRESENCE_OFFLINE_THRESHOLD_SECS,
             presence_disabled: false,
             user_presence_enabled: true,
+            presence_update: OwnUpdateState::Idle,
+            own_status: UserStatus::default(),
+            status_update: OwnUpdateState::Idle,
             server_clock_offset_secs: None,
         }
     }
@@ -1637,6 +1754,19 @@ impl AccountState {
         }
     }
 
+    /// The server named the user's `presence_enabled`. A change still on its way is not waited for:
+    /// another event follows if the server accepts it later.
+    pub(crate) fn server_set_presence_enabled(&mut self, enabled: bool) {
+        self.user_presence_enabled = enabled;
+        self.presence_update = OwnUpdateState::Idle;
+    }
+
+    /// The server named the user's own status. See [`Self::server_set_presence_enabled`].
+    pub(crate) fn server_set_own_status(&mut self, status: UserStatus) {
+        self.own_status = status;
+        self.status_update = OwnUpdateState::Idle;
+    }
+
     /// Adds presence reports to what is known.
     pub(crate) fn merge_presence(
         &mut self,
@@ -1753,11 +1883,18 @@ impl AccountState {
         }
         self.presence_disabled = reg.realm_presence_disabled.unwrap_or(false);
         self.avatar_changes_disabled = reg.realm_avatar_changes_disabled.unwrap_or(false);
-        self.user_presence_enabled = reg
-            .user_settings
-            .as_ref()
-            .and_then(|s| s.presence_enabled)
-            .unwrap_or(true);
+        self.server_set_presence_enabled(
+            reg.user_settings
+                .as_ref()
+                .and_then(|s| s.presence_enabled)
+                .unwrap_or(true),
+        );
+        let statuses = reg.user_status.as_ref();
+        let own_status = self
+            .user_id
+            .and_then(|me| statuses?.get(&me.0.to_string()).cloned())
+            .unwrap_or_default();
+        self.server_set_own_status(own_status.into());
         // Keys that are not user IDs come from servers that ignore `slim_presence`.
         self.merge_presence(
             reg.presences
