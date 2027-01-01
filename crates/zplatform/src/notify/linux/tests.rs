@@ -181,14 +181,22 @@ fn answer(
         write_from(stream, sender, message)
     };
     let member = call.header.member.as_deref().unwrap_or_default();
+    let error = |name: &str| Message::error_reply(serial + 1, serial, None, name, "");
     if call.header.destination.as_deref() == Some(BUS) {
         return match member {
             "Hello" => reply(BUS, EncodedBody::encode(&(":1.7",))?),
             "AddMatch" | "RemoveMatch" => reply(BUS, EncodedBody::empty()),
+            // `subscribe` asks for the owner of a well-known sender.
+            "GetNameOwner" => match state.owner {
+                Some(owner) => reply(BUS, EncodedBody::encode(&(owner,))?),
+                None => {
+                    let unowned = error("org.freedesktop.DBus.Error.NameHasNoOwner")?;
+                    write_from(stream, BUS, unowned)
+                }
+            },
             other => Err(format!("unexpected bus call {other}").into()),
         };
     }
-    let error = |name: &str| Message::error_reply(serial + 1, serial, None, name, "");
     let Some(owner) = state.owner else {
         let unknown = error("org.freedesktop.DBus.Error.ServiceUnknown")?;
         return write_from(stream, BUS, unknown);
