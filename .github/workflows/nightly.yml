@@ -75,6 +75,8 @@ jobs:
       # Restores the cache that ci.yml saves on main, and saves none: a second one for the same
       # dependencies would push other caches over GitHub's 10 GB limit.
       - uses: ./.github/actions/setup-test-build
+        with:
+          cache-epoch: ${{ vars.CI_CACHE_EPOCH }}
 
       - name: Finish installing Linux libraries and mold
         run: scripts/wait-linux-test-libs.sh
