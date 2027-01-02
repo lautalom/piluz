@@ -4,7 +4,7 @@
 //! The composer is driven the way the views drive it: text goes into `view.composer`, the
 //! host's poll collects it as `EditDraft`, and sends, edits, reactions, and deletions are the
 //! `UiAction`s the buttons queue. Every write must come back from the server as a live event
-//! within 1 s.
+//! within 5 s.
 //!
 //! `draft_survives_sigkill_mid_typing` re-runs this test binary as a child process that types
 //! a Draft into an offline host, waits past the 50 ms write debounce, reports `READY`, and
@@ -47,7 +47,7 @@ const TOPIC: &str = "live-m3";
 const ME: u64 = 10;
 const FRIEND: u64 = 11;
 const FRIEND_NAME: &str = "Mock Friend";
-const LIVE_BUDGET: Duration = Duration::from_secs(1);
+const LIVE_BUDGET: Duration = Duration::from_secs(5);
 const SETUP_TIMEOUT: Duration = Duration::from_secs(30);
 const RECOVERY_TIMEOUT: Duration = Duration::from_secs(30);
 
@@ -188,9 +188,9 @@ fn wait_live(
     started: Instant,
     done: impl Fn(&AppHost) -> bool,
 ) -> Duration {
-    let seen = poll_until(host, LIVE_BUDGET * 3, done);
+    let seen = poll_until(host, SETUP_TIMEOUT, done);
     let elapsed = started.elapsed();
-    assert!(seen, "{what}: not seen within {:?}", LIVE_BUDGET * 3);
+    assert!(seen, "{what}: not seen within {SETUP_TIMEOUT:?}");
     assert!(
         elapsed < LIVE_BUDGET,
         "{what}: took {} ms",

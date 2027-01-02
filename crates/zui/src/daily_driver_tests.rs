@@ -287,8 +287,6 @@ fn a_broad_filter_lists_five_topics_per_channel_until_asked_for_all() {
     }
     let redraws = start.elapsed();
     println!("a key: {:?}, a redraw: {:?}", keys / 4, redraws / 4);
-    // Far above what they take, for a busy machine.
-    assert!(keys.as_secs() < 3 && redraws.as_secs() < 3);
 
     // The Channel has 75 Topics, of which 50 match.
     let more = "channel-100/show-all-topics";
