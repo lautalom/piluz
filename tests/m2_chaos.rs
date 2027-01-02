@@ -168,9 +168,9 @@ fn wait_live(
     started: Instant,
     done: impl Fn(&AppHost) -> bool,
 ) -> Duration {
-    let seen = poll_until(host, LIVE_BUDGET * 3, done);
+    let seen = poll_until(host, SETUP_TIMEOUT, done);
     let elapsed = started.elapsed();
-    assert!(seen, "{what}: not seen within {:?}", LIVE_BUDGET * 3);
+    assert!(seen, "{what}: not seen within {SETUP_TIMEOUT:?}");
     assert!(
         elapsed < LIVE_BUDGET,
         "{what}: took {} ms",
