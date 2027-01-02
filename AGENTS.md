@@ -65,7 +65,7 @@ Enforced by `scripts/check_architecture.py`; read `docs/contracts.md` before cha
 - Account index, keychain, per-Account stores, removals, and supervisors belong in `app::accounts::AccountVault`; sign-in and re-auth model transitions belong in `ModelInput::AccountSignedIn`.
 - Browser SSO / `zulip://` and updater state transitions belong in sans-IO `app::sso_controller::SsoController` and `app::update_controller::UpdateController` (Tokio execution stays in `app::host::ship`).
 - Public fields of `zmodel::UserPreferences` and variants of `zui::SettingsChange`, `zmodel::UiAction`, and `zmodel::AccountRequest` must be mentioned in `docs/contracts.md`.
-- Production Rust code (`crates/*/src/**/*.rs`, excluding `#[cfg(test)]` modules and `*_tests.rs`/`tests.rs`) must not add new `#[allow(dead_code)]` attributes.
+- Production Rust code (`crates/*/src/**/*.rs`, excluding `#[cfg(test)]` modules and `*_tests.rs`/`tests.rs`) must not add new `#[allow(dead_code)]`, `#[expect(dead_code)]`, `#[allow(unused)]`, or `#[expect(unused)]` attributes.
 
 ## Other repo constraints
 
