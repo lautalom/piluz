@@ -27,13 +27,13 @@ const CHANNEL: ChannelId = ChannelId(4);
 const TOPIC: &str = "rich-content";
 /// Opening the SQLite cache, in every build.
 const CACHE_LOAD_BUDGET_MS: u128 = 300;
-/// Cache load plus the first frame. An unoptimized build spends about 700 ms in Rune's first
-/// headless frame on hosted Windows runners, where DirectWrite scans the fonts, so debug builds
-/// get a wider limit. Release builds keep the 300 ms budget.
+/// Cache load plus the first frame. Unoptimized builds on hosted Windows runners can take several
+/// seconds in Rune's first headless frame when DirectWrite scans fonts (5.3 s observed), so debug
+/// builds use a 30 s hang deadline per AGENTS.md. Release builds keep the 300 ms budget.
 #[cfg(not(debug_assertions))]
 const COLD_START_BUDGET_MS: u128 = 300;
 #[cfg(debug_assertions)]
-const COLD_START_BUDGET_MS: u128 = 3_000;
+const COLD_START_BUDGET_MS: u128 = 30_000;
 /// Distinctive text from fixture message bodies that must never reach the log.
 const BODY_SNIPPETS: &[&str] = &[
     "Where should we eat",
