@@ -1591,7 +1591,7 @@ fn background_section<S: HasViewState>(p: &Palette, v: &PiluzViewState) -> El {
     let preset = v.shared.prefs.theme_preset;
     let custom = v.shared.custom_background.as_ref();
     let has_custom = custom.is_some();
-    let style_choices = choices("backgrounds", label).children(
+    let style_choices = inline_choices("backgrounds", label).children(
         BackgroundStyle::ALL
             .into_iter()
             .filter(|style| *style != BackgroundStyle::Custom || has_custom)
@@ -1630,7 +1630,7 @@ fn background_section<S: HasViewState>(p: &Palette, v: &PiluzViewState) -> El {
     let remove_label = t!(tr, "settings.background_remove");
     let actions = row()
         .key("background-actions")
-        .w_full()
+        .max_w_full()
         .flex_wrap()
         .gap(8.0)
         .center_y()
@@ -1702,9 +1702,17 @@ fn background_section<S: HasViewState>(p: &Palette, v: &PiluzViewState) -> El {
             .w_full()
             .wrap()
     });
-    section(p, "settings-background", label)
+    // The buttons stay outside the radiogroup, which holds only the styles.
+    let background_row = row()
+        .key("background-row")
+        .w_full()
+        .flex_wrap()
+        .gap(8.0)
+        .center_y()
         .child(style_choices)
-        .child(actions)
+        .child(actions);
+    section(p, "settings-background", label)
+        .child(background_row)
         .children(error_line)
         .children(strength_row)
 }

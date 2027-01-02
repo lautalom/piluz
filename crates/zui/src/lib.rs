@@ -77,6 +77,8 @@ mod i18n_tests;
 #[cfg(test)]
 mod inline_math_tests;
 #[cfg(test)]
+mod layout_matrix_tests;
+#[cfg(test)]
 mod layout_tests;
 #[cfg(test)]
 mod mcp_status_tests;

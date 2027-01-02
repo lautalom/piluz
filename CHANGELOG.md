@@ -4,6 +4,10 @@ Changes to Piluz are listed here. The format follows [Keep a Changelog](https://
 
 ## [Unreleased]
 
+### Changed
+
+- In Settings → Appearance, "Choose image" and "Remove image" sit beside the window background styles when the dialog is wide enough, and wrap below them when it is not.
+
 ## [0.20.0] - 2027-01-01
 
 ### Added
