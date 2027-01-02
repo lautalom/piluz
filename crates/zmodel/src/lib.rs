@@ -51,7 +51,7 @@ pub use state::{
     LinkedMessage, MESSAGE_WINDOW_CAPACITY, MessageView, MessageWindow, OutgoingTypingState,
     OwnUpdateError, OwnUpdateState, PresenceStatus, ReactionView, ServerSearch, StatusEmoji,
     TopicSummary, TypingEntry, UploadState, UserPresence, UserStatus, UserSummary, WriteError,
-    conversation_of, custom_realm_icon, dm_preview_snippet,
+    conversation_of, custom_realm_icon, dm_preview_snippet, feed_conversation_key,
 };
 pub use topic_starts::{TopicStart, TopicStarts};
 pub use unread::{InboxEntry, UnreadTracker};

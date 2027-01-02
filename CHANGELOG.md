@@ -4,6 +4,10 @@ Changes to Piluz are listed here. The format follows [Keep a Changelog](https://
 
 ## [Unreleased]
 
+### Changed
+
+- The Combined Feed shows one row for each Conversation, with its latest message, supports loading older pages with "Load older messages", and never marks messages read until you open their Conversation.
+
 ## [0.20.1] - 2027-01-02
 
 ### Changed

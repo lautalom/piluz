@@ -460,8 +460,17 @@ fn failed_feeds_and_topic_lists_recover() {
     assert!(!host.view.feed_loading && shown(&host).is_empty());
     go_offline(&bench, &mut host);
     bench.server.set_blackout(None);
-    wait(&mut host, "the feed", |h| shown(h).ends_with(&ids));
-    assert!(!host.view.conversation.load_failed);
+    wait(&mut host, "the feed", |h| {
+        !h.view.conversation.load_failed
+            && active(h)
+                .feed_messages
+                .iter()
+                .map(|m| m.id.0)
+                .collect::<Vec<_>>()
+                .ends_with(&ids)
+    });
+    assert_eq!(shown(&host).last().copied(), ids.last().copied());
+    assert!(shown(&host).iter().filter(|id| ids.contains(id)).count() == 1);
 
     // A Topic list comes back with the Retry button.
     let topics = format!("/api/v1/users/me/{}/topics", CHANNEL.0);

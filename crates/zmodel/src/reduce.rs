@@ -33,6 +33,9 @@ use crate::{
 /// from the cache on cold start.
 pub const HISTORY_PAGE: u32 = 50;
 
+/// Messages requested per older Combined Feed page so busy Topics are crossed quickly.
+const COMBINED_FEED_OLDER_PAGE: u32 = 200;
+
 /// Messages requested to fill the previews of the Direct Message list.
 const RECENT_DMS_PAGE: u32 = 100;
 
@@ -79,6 +82,8 @@ pub enum UiAction {
         conversation: ConversationKey,
         before_id: MessageId,
     },
+    /// Fetch an older page of the Combined Feed before its oldest loaded message.
+    LoadOlderFeed,
     /// Return to the newest messages of the open Conversation after paging back detached it
     /// from them.
     JumpToLatest,
@@ -285,6 +290,7 @@ impl fmt::Debug for UiAction {
                 conversation,
                 before_id,
             } => dbg_struct_arm!(f, LoadOlderMessages, exhaustive, conversation, before_id),
+            Self::LoadOlderFeed => f.write_str("LoadOlderFeed"),
             Self::JumpToLatest => f.write_str("JumpToLatest"),
             Self::RetryFailedFetches => f.write_str("RetryFailedFetches"),
             Self::SetTopicVisibility {
@@ -1368,6 +1374,7 @@ fn reduce_response(
             view,
             generation,
             mut messages,
+            found_oldest,
             ..
         } => {
             let Some(acct) = state.account_mut(&account) else {
@@ -1375,6 +1382,8 @@ fn reduce_response(
             };
             let changes = acct.page_fetches.finish_feed(generation);
             if awaits_feed(acct, &view, generation) {
+                let page_empty = messages.is_empty();
+                let oldest_in_page = messages.iter().map(|m| MessageId(m.id)).min();
                 replay_over(acct, &changes, &mut messages);
                 let mut learned = false;
                 for dto in &messages {
@@ -1388,10 +1397,28 @@ fn reduce_response(
                     .filter_map(|dto| MessageView::from_dto(dto, &acct.realm_url))
                     .collect();
                 let persist_views = (!messages.is_empty()).then(|| views.clone());
-                // Server feeds hold only live arrivals while loading; local search results
-                // are not live and are replaced.
-                let merge_live = !acct.search_is_local;
-                acct.apply_feed_page(views, merge_live);
+                let found_oldest = found_oldest || page_empty;
+                if acct.feed_loading_older && !acct.feed_loading {
+                    acct.apply_older_feed_page(views, found_oldest);
+                    if let Some(min) = oldest_in_page {
+                        acct.feed_oldest_id = Some(
+                            acct.feed_oldest_id
+                                .map_or(min, |existing| existing.min(min)),
+                        );
+                    }
+                } else {
+                    // Server feeds hold only live arrivals while loading; local search results
+                    // are not live and are replaced.
+                    let merge_live = !acct.search_is_local;
+                    acct.apply_feed_page(views, merge_live);
+                    acct.feed_found_oldest = found_oldest;
+                    if let Some(min) = oldest_in_page {
+                        acct.feed_oldest_id = Some(
+                            acct.feed_oldest_id
+                                .map_or(min, |existing| existing.min(min)),
+                        );
+                    }
+                }
                 acct.search_is_local = false;
                 if let Some(views) = persist_views {
                     fx.push(Effect::PersistMessages {
@@ -1410,9 +1437,13 @@ fn reduce_response(
             if let Some(acct) = state.account_mut(&account) {
                 acct.page_fetches.finish_feed(generation);
                 if awaits_feed(acct, &view, generation) {
+                    let was_initial = acct.feed_loading;
                     acct.feed_loading = false;
+                    acct.feed_loading_older = false;
                     acct.feed_dropped.clear();
-                    acct.feed_error = Some(error);
+                    if was_initial || acct.feed_messages.is_empty() {
+                        acct.feed_error = Some(error);
+                    }
                 }
             }
         }
@@ -1770,6 +1801,8 @@ fn queue_reset(acct: &mut AccountState, now: Now, q: &QueueReset, fx: &mut Vec<E
     stale_topics.extend(std::mem::take(&mut acct.topics_errors).into_keys());
     acct.topic_starts.queue_replaced(!q.planned_replacement);
     let mut pages = acct.page_fetches.clear(acct.active_conversation.as_ref());
+    // The fetch lane was aborted, so no answer is coming for an in-flight older feed page.
+    acct.feed_loading_older = false;
     pages.append(&mut acct.history_retry);
     acct.history_error = None;
     if !q.planned_replacement {
@@ -1957,7 +1990,7 @@ fn fetch_pages_again(acct: &mut AccountState, pages: Vec<HistoryPage>, fx: &mut 
 
 /// Whether the active feed is waiting for the page of `view` with this generation.
 fn awaits_feed(acct: &AccountState, view: &ActiveView, generation: u64) -> bool {
-    acct.feed_loading
+    (acct.feed_loading || acct.feed_loading_older)
         && acct.feed_generation == generation
         && acct.active_view.as_ref() == Some(view)
 }
@@ -3864,8 +3897,22 @@ fn open_view(acct: &mut AccountState, view: ActiveView, fx: &mut Vec<Effect>) {
 
 /// Requests a feed page under a new generation, so that the answer to an earlier request is no
 /// longer accepted.
-fn fetch_feed(acct: &mut AccountState, view: ActiveView, narrow: Vec<NarrowTerm>) -> Effect {
-    let mut query = GetMessagesQuery::newest(narrow, HISTORY_PAGE);
+fn fetch_feed(
+    acct: &mut AccountState,
+    view: ActiveView,
+    narrow: Vec<NarrowTerm>,
+    before_id: Option<MessageId>,
+) -> Effect {
+    let page_size = if before_id.is_some() && view == ActiveView::CombinedFeed {
+        COMBINED_FEED_OLDER_PAGE
+    } else {
+        HISTORY_PAGE
+    };
+    let mut query = GetMessagesQuery::newest(narrow, page_size);
+    if let Some(id) = before_id {
+        query.anchor = Anchor::Message(id.0);
+        query.include_anchor = false;
+    }
     query.allow_empty_topic_name = acct.feature_level >= 334;
     acct.feed_generation += 1;
     acct.page_fetches.begin_feed(acct.feed_generation);
@@ -3942,7 +3989,7 @@ fn start_feed(acct: &mut AccountState, view: ActiveView, fx: &mut Vec<Effect>) {
         }
     };
     acct.clear_feed(true);
-    fx.push(fetch_feed(acct, view, narrow));
+    fx.push(fetch_feed(acct, view, narrow, None));
 }
 
 /// Marks `ids` read in the unread counts and on every in-memory copy of the messages, before
@@ -4274,6 +4321,29 @@ fn ui_action(state: &mut AppState, action: UiAction, fx: &mut Vec<Effect>) {
                 acct,
                 conversation,
                 HistoryPage::Before(before_id),
+            ));
+        }
+        UiAction::LoadOlderFeed => {
+            if acct.active_view != Some(ActiveView::CombinedFeed)
+                || acct.connection != ConnectionState::Connected
+                || acct.feed_loading
+                || acct.feed_loading_older
+                || acct.feed_found_oldest
+            {
+                return;
+            }
+            let Some(before_id) = acct
+                .feed_oldest_id
+                .or_else(|| acct.feed_messages.first().map(|m| m.id))
+            else {
+                return;
+            };
+            acct.feed_loading_older = true;
+            fx.push(fetch_feed(
+                acct,
+                ActiveView::CombinedFeed,
+                Vec::new(),
+                Some(before_id),
             ));
         }
         UiAction::JumpToLatest => {
@@ -8047,6 +8117,163 @@ mod tests {
             a.feed_messages.last().map(|m| m.id),
             Some(MessageId(10_000))
         );
+    }
+
+    #[test]
+    fn combined_feed_paginates_and_preserves_older_conversations() -> Result<(), serde_json::Error>
+    {
+        let (mut state, id) = app();
+        let fx = ui(&mut state, UiAction::OpenView(ActiveView::CombinedFeed));
+        assert_eq!(fetch_feeds(&fx), vec![(ActiveView::CombinedFeed, vec![])]);
+
+        // Initial page with 20 messages from a busy Topic, not at oldest yet.
+        let mut first_page = dtos((501..=520).map(|mid| channel_msg(mid, "busy")).collect())?;
+        first_page.sort_by_key(|m| m.id);
+        let gen1 = acct(&state).feed_generation;
+        reduce(
+            &mut state,
+            ModelInput::Response {
+                account: id.clone(),
+                response: AccountResponse::FeedLoaded {
+                    view: ActiveView::CombinedFeed,
+                    generation: gen1,
+                    messages: first_page,
+                    found_oldest: false,
+                    found_newest: true,
+                },
+            },
+        );
+        assert_eq!(acct(&state).feed_oldest_id, Some(MessageId(501)));
+        assert!(!acct(&state).feed_found_oldest);
+        assert!(!acct(&state).feed_loading);
+
+        // Request an older page; duplicate requests while in flight are ignored.
+        let fx = ui(&mut state, UiAction::LoadOlderFeed);
+        assert!(acct(&state).feed_loading_older);
+        assert_eq!(fx.len(), 1);
+        let Some(Effect::Request {
+            request: AccountRequest::FetchFeed { query, .. },
+            ..
+        }) = fx.first()
+        else {
+            panic!("expected FetchFeed for LoadOlderFeed, got {fx:?}");
+        };
+        assert_eq!(query.anchor, Anchor::Message(501));
+        assert!(!query.include_anchor);
+        assert_eq!(query.num_before, COMBINED_FEED_OLDER_PAGE);
+        assert!(ui(&mut state, UiAction::LoadOlderFeed).is_empty());
+
+        // A planned queue replacement aborts the in-flight page fetch without restarting the
+        // feed, so it must clear feed_loading_older and let the user retry.
+        let planned = QueueReset {
+            account: id.clone(),
+            register: fixture_register(|_| {})?,
+            planned_replacement: true,
+        };
+        reduce(&mut state, ModelInput::QueueReset(planned));
+        assert!(!acct(&state).feed_loading_older);
+        assert_eq!(acct(&state).feed_messages.len(), 20);
+        let fx = ui(&mut state, UiAction::LoadOlderFeed);
+        let Some(Effect::Request {
+            request: AccountRequest::FetchFeed { generation, .. },
+            ..
+        }) = fx.first()
+        else {
+            panic!("expected retry FetchFeed after planned QueueReset, got {fx:?}");
+        };
+
+        // A failed older-page request keeps loaded rows and allows retry.
+        let gen_failed = *generation;
+        reduce(
+            &mut state,
+            ModelInput::Response {
+                account: id.clone(),
+                response: AccountResponse::FeedFailed {
+                    view: ActiveView::CombinedFeed,
+                    generation: gen_failed,
+                    error: "timeout".to_owned(),
+                },
+            },
+        );
+        assert!(!acct(&state).feed_loading_older);
+        assert!(acct(&state).feed_error.is_none());
+        assert_eq!(acct(&state).feed_messages.len(), 20);
+
+        // Retry succeeds and loads a quiet Conversation plus many busy duplicates.
+        let fx = ui(&mut state, UiAction::LoadOlderFeed);
+        let Some(Effect::Request {
+            request: AccountRequest::FetchFeed { generation, .. },
+            ..
+        }) = fx.first()
+        else {
+            panic!("expected retry FetchFeed, got {fx:?}");
+        };
+        let gen2 = *generation;
+        let mut older_raw = vec![channel_msg(10, "quiet")];
+        older_raw.extend((11..=450).map(|mid| channel_msg(mid, "busy")));
+        let older_page = dtos(older_raw)?;
+        reduce(
+            &mut state,
+            ModelInput::Response {
+                account: id.clone(),
+                response: AccountResponse::FeedLoaded {
+                    view: ActiveView::CombinedFeed,
+                    generation: gen2,
+                    messages: older_page,
+                    found_oldest: false,
+                    found_newest: false,
+                },
+            },
+        );
+        let a = acct(&state);
+        assert!(!a.feed_loading_older);
+        assert_eq!(a.feed_oldest_id, Some(MessageId(10)));
+        assert_eq!(a.feed_messages.len(), MESSAGE_WINDOW_CAPACITY);
+        assert!(
+            a.feed_messages.iter().any(|m| m.id == MessageId(10)),
+            "quiet Conversation's sole post must not be pruned by busy duplicates"
+        );
+
+        // A live message in the busy Topic still keeps the quiet Conversation's sole post.
+        let live_msg = view_of(600);
+        acct_mut(&mut state).feed_upsert(live_msg);
+        assert_eq!(acct(&state).feed_messages.len(), MESSAGE_WINDOW_CAPACITY);
+        assert!(
+            acct(&state)
+                .feed_messages
+                .iter()
+                .any(|m| m.id == MessageId(10))
+        );
+
+        // Reaching the oldest message stops further pagination.
+        let fx = ui(&mut state, UiAction::LoadOlderFeed);
+        let Some(Effect::Request {
+            request: AccountRequest::FetchFeed {
+                query, generation, ..
+            },
+            ..
+        }) = fx.first()
+        else {
+            panic!("expected final FetchFeed, got {fx:?}");
+        };
+        assert_eq!(query.anchor, Anchor::Message(10));
+        let gen3 = *generation;
+        reduce(
+            &mut state,
+            ModelInput::Response {
+                account: id,
+                response: AccountResponse::FeedLoaded {
+                    view: ActiveView::CombinedFeed,
+                    generation: gen3,
+                    messages: vec![],
+                    found_oldest: true,
+                    found_newest: false,
+                },
+            },
+        );
+        assert!(acct(&state).feed_found_oldest);
+        assert!(ui(&mut state, UiAction::LoadOlderFeed).is_empty());
+        Ok(())
     }
 
     #[test]
