@@ -4,6 +4,11 @@ set -euo pipefail
 
 cd "$(dirname "${BASH_SOURCE[0]}")/.."
 
+if [[ -z "${RUSTC_WRAPPER+x}" ]] && command -v sccache >/dev/null 2>&1; then
+    export RUSTC_WRAPPER=sccache
+    echo "== sccache: enabled (RUSTC_WRAPPER=sccache)"
+fi
+
 echo "== Rune pins"
 python3 scripts/check_rune_pins.py
 
@@ -47,6 +52,16 @@ python3 scripts/check_architecture.py
 
 echo "== cargo fmt"
 cargo fmt --all -- --check
+
+if [[ "${PILUZ_CI_NO_LOCK:-0}" != "1" ]] && command -v flock >/dev/null 2>&1; then
+    lock_file="${XDG_CACHE_HOME:-$HOME/.cache}/piluz-ci-local.lock"
+    mkdir -p "$(dirname "$lock_file")"
+    exec 9>"$lock_file"
+    if ! flock -n 9; then
+        echo "== waiting for Cargo lock ($lock_file)"
+        flock 9
+    fi
+fi
 
 echo "== cargo clippy"
 cargo clippy --locked --workspace --all-targets -- -D warnings

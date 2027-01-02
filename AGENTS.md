@@ -18,6 +18,8 @@ Run `scripts/ci-local.sh` before pushing. It runs these checks from `.github/wor
 - Dependency DAG checks (`zui` must not reach `reqwest`, `tokio`, `rusqlite`, `zsync`, or `zstore`; `zapi` must not reach `rune*` or `rusqlite`; `zmodel` must not reach `reqwest`, `tokio`, `rusqlite`, `rune*`, `zplatform`, `zstore`, or `zsync`)
 - Headless `--snap` checks with `--features scenes`
 
+`scripts/ci-local.sh` auto-enables `RUSTC_WRAPPER=sccache` when `sccache` is on `PATH` and `RUSTC_WRAPPER` is unset, respects `CARGO_BUILD_JOBS` if set (use e.g. `CARGO_BUILD_JOBS=4` when running concurrent worktrees), and serializes heavy Cargo steps across worktrees with `flock` on `${XDG_CACHE_HOME:-$HOME/.cache}/piluz-ci-local.lock` when `flock` is available (set `PILUZ_CI_NO_LOCK=1` to bypass).
+
 CI also builds and packages releases and runs on Linux, macOS and Windows, which the script does not. CI runs the tests in two shards. The `zui` shard is one `cargo test --locked -p zui` process, so its tests share the system fonts Rune loads once per process. The other shard runs everything else, except `self_update`, with `cargo nextest` and the overrides in `.config/nextest.toml`, in two slices on Linux and Windows. The script uses `cargo test` for all of it.
 
 Clippy, the tests and `nightly.yml` set up through `.github/actions/setup-test-build`, so they share one Cargo cache per system. Keep it that way: a job with its own Cargo cache pushes others over GitHub's 10 GB limit. The `release` job builds without LTO. `release-cache` runs on `main` and does the build with thin LTO, which fills the cache `release.yml` restores, only when that cache is missing. An error that only LTO causes therefore shows up there, after the merge, or in `release.yml`.
@@ -28,7 +30,7 @@ Pull requests test only the crates they change and the crates that depend on tho
 
 ## Tests that fail now and then
 
-`nightly.yml` runs two things that pull requests do not: `scripts/stress-tests.sh`, which runs the tests 10 times with 8 of them per CPU, and the Docker tests against a real Zulip server (`scripts/*-docker-demo.sh`). It also runs on pull requests that change those files.
+`nightly.yml` runs two things that pull requests do not: `scripts/stress-tests.sh`, which runs the tests 10 times with 8 of them per CPU (requires `cargo-nextest`), and the Docker tests against a real Zulip server (`scripts/*-docker-demo.sh`). It also runs on pull requests that change those files.
 
 - When a test fails in CI, do not only run it again. Read the assertion, make it fail with `scripts/stress-tests.sh -p <crate> <test name>`, and say whether the app or the test is wrong before you merge, tag or release.
 - Do not assert that something took less than a fixed time, unless that time is what the test is about. Assert what happened instead. A deadline that only stops a hang is fine; make it 30 s or more.
@@ -62,6 +64,8 @@ Enforced by `scripts/check_architecture.py`; read `docs/contracts.md` before cha
 - Per-Account Zulip RPCs belong in `zmodel::AccountRequest` and `zmodel::AccountResponse` (routed through `SyncCommand::Request` and `SyncSignal::Response`).
 - Account index, keychain, per-Account stores, removals, and supervisors belong in `app::accounts::AccountVault`; sign-in and re-auth model transitions belong in `ModelInput::AccountSignedIn`.
 - Browser SSO / `zulip://` and updater state transitions belong in sans-IO `app::sso_controller::SsoController` and `app::update_controller::UpdateController` (Tokio execution stays in `app::host::ship`).
+- Public fields of `zmodel::UserPreferences` and variants of `zui::SettingsChange`, `zmodel::UiAction`, and `zmodel::AccountRequest` must be mentioned in `docs/contracts.md`.
+- Production Rust code (`crates/*/src/**/*.rs`, excluding `#[cfg(test)]` modules and `*_tests.rs`/`tests.rs`) must not add new `#[allow(dead_code)]` attributes.
 
 ## Other repo constraints
 
