@@ -1101,6 +1101,8 @@ fn show_more_passes_its_focus_to_the_first_new_row() {
     rt.update(|_, tx| tx.focus("dm-inbox-row-5", true));
     settle(&mut rt);
     press(&mut rt, Key::Tab);
+    assert_eq!(focused(&rt), "dm-inbox-actions-5");
+    press(&mut rt, Key::Tab);
     assert_eq!(focused(&rt), "dm-inbox-more");
     press(&mut rt, Key::Enter);
     settle(&mut rt);
@@ -1916,4 +1918,59 @@ fn folding_the_inbox_keeps_focus_where_there_is_no_room_for_more() {
         focused.and_then(|e| e.key).as_deref(),
         Some("dm-inbox-row-0")
     );
+}
+
+#[test]
+fn dm_row_actions_button_and_right_click_open_the_menu() {
+    let app = crate::demo_dm_inbox_app_state();
+    let mut rt = sized(view_of(&app), (1280.0, 800.0));
+    let button = "dm-inbox-actions-0";
+    let focused_key = |rt: &Window| {
+        rt.elements()
+            .into_iter()
+            .find(|e| e.focused && !e.exiting)
+            .and_then(|e| e.key)
+            .unwrap_or_default()
+    };
+
+    rt.click(button);
+    settle(&mut rt);
+    assert!(has(&rt, "dm-menu"));
+    assert!(has(&rt, "dm-menu-archive"));
+    let anchor = element(&rt, button).rect;
+    let menu = element(&rt, "dm-menu").rect;
+    assert_eq!(menu[1], anchor[1] + anchor[3] + 4.0, "{menu:?} {anchor:?}");
+    assert!(
+        menu[0] + menu[2] <= anchor[0] + anchor[2] + 0.5,
+        "menu right edge exceeded anchor: {menu:?} {anchor:?}"
+    );
+
+    press(&mut rt, Key::Escape);
+    settle(&mut rt);
+    assert!(rt.state.dm_menu().is_none());
+    assert_eq!(focused_key(&rt), button);
+
+    // Keyboard activation on the actions button moves focus into the menu.
+    press(&mut rt, Key::Enter);
+    settle(&mut rt);
+    assert!(has(&rt, "dm-menu"));
+    assert_eq!(focused_key(&rt), "dm-menu-pin");
+    press(&mut rt, Key::Escape);
+    settle(&mut rt);
+
+    // Right-clicking the row or the actions button also opens the menu and restores focus on close.
+    for target in ["dm-inbox-row-0", button] {
+        let rect = element(&rt, target).rect;
+        let cx = rect[0] + rect[2] * 0.5;
+        let cy = rect[1] + rect[3] * 0.5;
+        rt.secondary_down(cx, cy);
+        rt.secondary_up(cx, cy);
+        settle(&mut rt);
+        assert!(has(&rt, "dm-menu"), "secondary click failed on {target}");
+        assert!(has(&rt, "dm-menu-archive"));
+        press(&mut rt, Key::Escape);
+        settle(&mut rt);
+        assert!(rt.state.dm_menu().is_none());
+        assert_eq!(focused_key(&rt), button);
+    }
 }
