@@ -8,7 +8,7 @@ use std::collections::{BTreeMap, HashSet};
 
 use rune::{
     Align, Color, Direction, Drag, El, GrowthSpec, Key, KeyEvent, Orientation, Phase, Pixels,
-    ScrollSpec, Side, SurfaceFit, TextEdit, TextStyle, Tx, col, el, row, text,
+    ScrollSpec, Side, SurfaceFit, TextEdit, TextStyle, Tx, col, el, icon, row, text,
 };
 use rune_i18n::{DateSkeleton, TimeZone};
 use zmodel::{
@@ -19,6 +19,7 @@ use crate::composer::{self, ComposerMode, action_button};
 use crate::dm_picker::{self, DmPickerUser};
 use crate::fold::SearchQuery;
 use crate::i18n::{Tr, t};
+use crate::icons::DOTS;
 use crate::menu::{focus_step, menu_step, menu_text_item};
 use crate::overlay::ActiveOverlay;
 use crate::pane_resize::{dm_list_divider, vertical_resize_cursor};
@@ -849,7 +850,53 @@ fn dm_row<S: HasViewState>(
         )
         .children(unsent_mark(p, dm.has_unsent))
         .children(unread_pill(p, dm.unread));
-    list_row(p, row_key, label, dm.active)
+    // The row button and the actions button sit side by side in a plain row so assistive
+    // technology can reach each one separately (matching channel_list.rs). The button stays
+    // visible so Archive and other actions can be found without right-clicking.
+    let open = v.dm_menu() == Some(&dm.key);
+    let actions_label = t!(tr, "dm_inbox.actions");
+    let actions_key = dm.key.clone();
+    let actions_secondary_key = dm.key.clone();
+    let entry_secondary_key = dm.key.clone();
+    let actions = el()
+        .key(dm_actions_key(i))
+        .role("button")
+        .label(name_for(actions_label, &dm.label))
+        .help(actions_label)
+        .expanded(open)
+        .size(24.0, 24.0)
+        .shrink_by(0.0)
+        .radius(6.0)
+        .center()
+        .fill(if open { p.hairline } else { Color::TRANSPARENT })
+        .hover(p.hairline)
+        .on_press(move |s: &mut S, tx: &mut Tx| {
+            s.view_state_mut().open_dm_menu(actions_key.clone());
+            tx.focus_when_shown(DM_MENU_PIN, tx.focus_visible());
+        })
+        .on_secondary_press(move |s: &mut S, _press, tx: &mut Tx| {
+            s.view_state_mut()
+                .open_dm_menu(actions_secondary_key.clone());
+            tx.focus_when_shown(DM_MENU_PIN, tx.focus_visible());
+        })
+        .child(
+            icon(&DOTS, 16.0)
+                .key("icon")
+                .color(if open { p.text } else { p.text_faint })
+                .a11y_hidden(),
+        );
+    let open_row = row()
+        .key(row_key)
+        .role("button")
+        .label(label)
+        .checked(dm.active)
+        .grow(1.0)
+        .min_w(0.0)
+        .h_full()
+        .pl(12.0)
+        .pr(2.0)
+        .gap(10.0)
+        .center_y()
         .on_press(open_dm::<S>(dm.key.clone()))
         .on_secondary_press(move |s: &mut S, _press, tx: &mut Tx| {
             s.view_state_mut().open_dm_menu(menu_key.clone());
@@ -872,7 +919,22 @@ fn dm_row<S: HasViewState>(
                 .gap(2.0)
                 .child(top)
                 .child(bottom),
-        )
+        );
+    row()
+        .key(format!("dm-inbox-entry-{i}"))
+        .w_full()
+        .h(LIST_ROW_HEIGHT)
+        .shrink_by(0.0)
+        .pr(4.0)
+        .center_y()
+        .fill(if dm.active { p.raised } else { p.row_content })
+        .hover(p.raised)
+        .on_secondary_press(move |s: &mut S, _press, tx: &mut Tx| {
+            s.view_state_mut().open_dm_menu(entry_secondary_key.clone());
+            tx.focus_when_shown(DM_MENU_PIN, tx.focus_visible());
+        })
+        .child(open_row)
+        .child(actions)
 }
 
 fn person_row<S: HasViewState>(p: &Palette, v: &PiluzViewState, person: &PersonRow) -> El {
@@ -1075,7 +1137,7 @@ fn list_header<S: HasViewState>(p: &Palette, v: &PiluzViewState, sidebar_shown: 
 
 fn list_item_key<S: HasViewState>(s: &S, i: usize) -> Cow<'_, str> {
     match s.view_state().dm_inbox_item(i) {
-        Some(ListItem::Dm(_)) => Cow::Owned(format!("dm-inbox-row-{i}")),
+        Some(ListItem::Dm(_)) => Cow::Owned(format!("dm-inbox-entry-{i}")),
         Some(ListItem::NoDms) => Cow::Borrowed("dm-inbox-no-rows"),
         Some(ListItem::MoreDms) => Cow::Borrowed("dm-inbox-more"),
         Some(ListItem::PeopleHeading) => Cow::Borrowed("dm-inbox-people"),
@@ -1250,7 +1312,7 @@ fn fewer_dms_row<S: HasViewState>(p: &Palette, tr: Tr) -> El {
             s.view_state_mut().list_fewer_dms();
             // From the top, so that the newest are in view and not only the row for more. The
             // newest takes focus, as a short window has no room for that row.
-            tx.scroll_into_view_in("dm-inbox-list", "dm-inbox-row-0");
+            tx.scroll_into_view_in("dm-inbox-list", "dm-inbox-entry-0");
             tx.focus("dm-inbox-row-0", tx.focus_visible());
         })
         .child(
@@ -1598,11 +1660,15 @@ fn can_delete_latest(v: &PiluzViewState, dm: &DmRow) -> bool {
     dm.max_message_id.0 > 0 && dm.last_sender_id.is_some() && dm.last_sender_id == v.current_user
 }
 
+fn dm_actions_key(i: usize) -> String {
+    format!("dm-inbox-actions-{i}")
+}
+
 fn dm_menu_anchor(v: &PiluzViewState, key: &ConversationKey) -> Option<String> {
     v.dm_inbox_rows()
         .enumerate()
         .find(|(_, dm)| &dm.key == key)
-        .map(|(i, _)| format!("dm-inbox-row-{i}"))
+        .map(|(i, _)| dm_actions_key(i))
 }
 
 fn close_dm_menu(v: &mut PiluzViewState, tx: &mut Tx) {
@@ -1660,7 +1726,7 @@ fn dm_menu_key<S: HasViewState>(s: &mut S, ev: &KeyEvent, tx: &mut Tx) -> bool {
     true
 }
 
-/// Right-click context menu for an Inbox Direct Message row.
+/// Context menu for an Inbox Direct Message row (opened by its `⋯` button or right-click).
 pub(crate) fn dm_menu<S: HasViewState>(p: &Palette, v: &PiluzViewState) -> Option<El> {
     let state = v.dm_menu_state()?;
     let key = state.conversation.clone();
@@ -1728,7 +1794,7 @@ pub(crate) fn dm_menu<S: HasViewState>(p: &Palette, v: &PiluzViewState) -> Optio
             menu.child(prompt_el)
                 .child(confirm_item)
                 .child(cancel_item)
-                .anchored_fit(anchor, Side::Bottom, Align::Start, 4.0),
+                .anchored_fit(anchor, Side::Bottom, Align::End, 4.0),
         );
     }
 
@@ -1852,6 +1918,6 @@ pub(crate) fn dm_menu<S: HasViewState>(p: &Palette, v: &PiluzViewState) -> Optio
             .child(mute_item)
             .child(archive_item)
             .children(delete_item)
-            .anchored_fit(anchor, Side::Bottom, Align::Start, 4.0),
+            .anchored_fit(anchor, Side::Bottom, Align::End, 4.0),
     )
 }

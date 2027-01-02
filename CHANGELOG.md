@@ -4,6 +4,10 @@ Changes to Piluz are listed here. The format follows [Keep a Changelog](https://
 
 ## [Unreleased]
 
+### Added
+
+- Direct Message rows in the Inbox have a `⋯` button that opens the conversation actions menu (Pin, Mark as read/unread, Mute, Archive, Delete latest message) without requiring right-click.
+
 ## [0.20.1] - 2027-01-02
 
 ### Changed
