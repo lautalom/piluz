@@ -11,3 +11,12 @@ success-output = "final"
 [[profile.default.overrides]]
 filter = 'package(zrender) & test(=dom::tests::unmatched_end_tags_in_a_discarded_subtree_are_linear)'
 threads-required = "num-test-threads"
+
+# Rune gives each formula 250 ms of wall-clock time and never retries one that misses it (Gap 28 in
+# docs/rune-gaps.md). `num-cpus` is not enough: `scripts/stress-tests.sh` runs 8 tests per CPU.
+[[profile.default.overrides]]
+filter = '''
+(package(app) & test(=host::tests::inline_math_that_comes_back_after_a_rest_is_typeset))
+| (package(zui) & test(/^inline_math_tests::/))
+'''
+threads-required = "num-test-threads"
