@@ -227,3 +227,20 @@ Gaps in `anomalyco/rune` at pinned commit `f89a243c4c26616d73d5c2773ac441ced71c4
 - What is missing: at `f89a243c`, the `Waker` that `setup` gets asks for a redraw, and `AppSpec::poll` runs with the next frame. On Wayland a redraw waits for `wl_callback.done` (`FrameCallbackState::can_redraw` in `crates/rune-window/src/unix/wayland/window/state.rs`), and a compositor does not send it to a window that it does not show.
 - Workaround: the network runtime gets `waker_that_polls_without_a_frame` (`crates/app/src/main.rs`) in place of Rune's waker. It runs `poll` through `AppHandle::update_if`, which Rune handles with the wake event itself. Wakes that arrive before that poll share it.
 - Two tests in `crates/app/src/main.rs` cover the waker without a window. CI has no Wayland compositor. To check the real thing, run Piluz in `sway` with `WLR_BACKENDS=headless`, go to another workspace with `swaymsg workspace 2`, and save a Draft with `piluz --mcp`: its file has to leave `incoming-drafts` within a few seconds.
+
+## Gap 28: A formula that misses Rune's 250 ms deadline is never typeset
+
+- What we needed: every valid formula typeset, also when the machine is busy.
+- What happened: `host::tests::inline_math_that_comes_back_after_a_rest_is_typeset` failed now and then under load. The formula stayed as its TeX until the test's own 30 s deadline, which looked like a hang.
+- What is missing, at `f4a5ac0`:
+  - `WALL_DEADLINE` (`crates/rune-kit-core/src/math/sandbox.rs`, line 36) gives each formula 250 ms of wall-clock time. Time the `rune-math` thread waits for a CPU counts, and so does what only the first formula needs: the wasm instance and the KaTeX fonts.
+  - A missed deadline gives `None`, as invalid TeX does. `finish_job` (`crates/rune-kit-core/src/math/mod.rs`, line 433) caches both as `CacheEntry::Failed`, which native code never tries again.
+  - `take_bitmaps` (`crates/rune-kit-core/src/math/cache.rs`, line 363), which `Client::rest()` calls, drops only `Ready` entries. A failed formula is still failed after `rest()` and `hold()`.
+- Effect: a formula first drawn while the CPU is starved stays as TeX until the entry is evicted, Piluz restarts, or a new text size, text color or scale changes the cache key. This follows from the code and was not reproduced in a release build. Display math uses the same code.
+- Evidence, from copies of the test binary started together on Linux:
+  - 16 copies on 2 CPUs: all 16 failed. With an `LD_PRELOAD` shim that ran the monotonic clock of the `rune-math` thread, and no other, at 1/100 speed, all 16 passed. With the shim at normal speed, 11 of 16 failed.
+  - 6 copies on 6 CPUs passed, and all 6 failed with that clock 50 times as fast.
+  - `had_math`, `rest()` and `hold()` in Piluz are not the cause: a formula failed the same way in a client that never rested. Once the CPUs were free, that formula still failed after `rest()` and `hold()`, and a different one was typeset.
+- Workaround: none in the app, because `MathClient` neither reports the failure nor clears it. `.config/nextest.toml` runs the tests that typeset math alone, so other tests do not starve them. That does not cover `cargo test`, which `scripts/ci-local.sh` and the `zui` shard in CI use.
+- Upstream request: report a missed deadline separately from invalid TeX and retry it up to a cap, as `MAX_RELOAD_RETRIES` does for reloads. Measuring the thread's CPU time would also do, since the fuel limit already bounds the work in wasm.
+- Upstream status: not drafted yet.
