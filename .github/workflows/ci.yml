@@ -161,7 +161,7 @@ jobs:
           python3 scripts/check_i18n.py
           python3 scripts/check_site.py
           python3 scripts/check_architecture.py
-          bash -n scripts/*.sh
+          for f in scripts/*.sh; do bash -n "$f"; done
           python3 -c '
           import glob, yaml
           for path in sorted(glob.glob(".github/workflows/*.yml") + glob.glob(".github/actions/*/action.yml")):

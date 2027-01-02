@@ -4,6 +4,11 @@ set -euo pipefail
 
 cd "$(dirname "${BASH_SOURCE[0]}")/.."
 
+if [[ -z "${RUSTC_WRAPPER+x}" ]] && command -v sccache >/dev/null 2>&1; then
+    export RUSTC_WRAPPER=sccache
+    echo "== sccache: enabled (RUSTC_WRAPPER=sccache)"
+fi
+
 echo "== Rune pins"
 python3 scripts/check_rune_pins.py
 
@@ -14,7 +19,9 @@ echo "== landing site"
 python3 scripts/check_site.py
 
 echo "== shell syntax"
-bash -n scripts/*.sh
+for f in scripts/*.sh; do
+    bash -n "$f"
+done
 
 echo "== workflow YAML"
 if python3 -c 'import yaml' 2>/dev/null; then
@@ -48,25 +55,35 @@ python3 scripts/check_architecture.py
 echo "== cargo fmt"
 cargo fmt --all -- --check
 
+if [[ "${PILUZ_CI_NO_LOCK:-0}" != "1" ]] && command -v flock >/dev/null 2>&1; then
+    lock_file="${XDG_CACHE_HOME:-$HOME/.cache}/piluz-ci-local.lock"
+    mkdir -p "$(dirname "$lock_file")"
+    exec 9>"$lock_file"
+    if ! flock -n 9; then
+        echo "== waiting for Cargo lock ($lock_file)"
+        flock 9
+    fi
+fi
+
 echo "== cargo clippy"
-cargo clippy --locked --workspace --all-targets -- -D warnings
+cargo clippy --locked --workspace --all-targets -- -D warnings 9>&-
 
 echo "== cargo test"
-cargo test --locked --workspace
-cargo test --locked -p app --test redaction
+cargo test --locked --workspace 9>&-
+cargo test --locked -p app --test redaction 9>&-
 
 echo "== dependency DAG"
-zui_tree="$(cargo tree --locked -p zui --edges normal)"
+zui_tree="$(cargo tree --locked -p zui --edges normal 9>&-)"
 if grep -E '\b(reqwest|tokio|rusqlite|zsync|zstore) v' <<<"$zui_tree"; then
     echo "zui depends on a crate it must not reach" >&2
     exit 1
 fi
-zapi_tree="$(cargo tree --locked -p zapi --edges normal)"
+zapi_tree="$(cargo tree --locked -p zapi --edges normal 9>&-)"
 if grep -E '\b(rune(-[a-z0-9]+)*|rusqlite) v' <<<"$zapi_tree"; then
     echo "zapi depends on a crate it must not reach" >&2
     exit 1
 fi
-zmodel_tree="$(cargo tree --locked -p zmodel --edges normal)"
+zmodel_tree="$(cargo tree --locked -p zmodel --edges normal 9>&-)"
 if grep -E '\b(reqwest|tokio|rusqlite|rune(-[a-z0-9]+)*|zplatform|zstore|zsync) v' <<<"$zmodel_tree"; then
     echo "zmodel depends on a crate it must not reach" >&2
     exit 1
@@ -78,7 +95,7 @@ tmp_dir="$(mktemp -d)"
 trap 'rm -rf "$tmp_dir"' EXIT
 for scene in skeleton m4-daily; do
     tmp_png="$tmp_dir/piluz-${scene}.png"
-    PILUZ_DATA_DIR="$tmp_dir/data-${scene}" cargo run --locked -p app --features scenes -- --snap "$tmp_png" --scene "$scene"
+    PILUZ_DATA_DIR="$tmp_dir/data-${scene}" cargo run --locked -p app --features scenes -- --snap "$tmp_png" --scene "$scene" 9>&-
     if [[ ! -s "$tmp_png" ]]; then
         echo "--snap ($scene) produced no PNG" >&2
         exit 1
