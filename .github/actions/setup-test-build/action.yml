@@ -7,6 +7,10 @@ inputs:
     description: Whether to save the Cargo cache.
     required: false
     default: 'false'
+  cache-epoch:
+    description: Optional suffix that rotates the cache key (passed from vars.CI_CACHE_EPOCH).
+    required: false
+    default: ''
 outputs:
   cache-hit:
     description: Whether the Cargo cache was restored with an exact key.
@@ -68,9 +72,19 @@ runs:
       with:
         prefix-key: "clippy-and-test"
         add-job-id-key: false
-        # The suffix leaves behind the Windows caches made with short file names.
-        key: ${{ steps.manifest.outputs.key }}${{ runner.os == 'Windows' && '-long-names' || '' }}
+        # The Windows suffix leaves behind caches made with short file names.
+        # The macOS suffix skips the key left unresolvable after run 53151705962 timed out mid-upload.
+        # Set repository variable CI_CACHE_EPOCH to rotate keys without a PR if a reservation ever sticks again.
+        key: ${{ steps.manifest.outputs.key }}${{ runner.os == 'Windows' && '-long-names' || (runner.os == 'macOS' && '-v2' || '') }}${{ inputs.cache-epoch && format('-{0}', inputs.cache-epoch) || '' }}
         save-if: ${{ inputs.save-cache }}
+
+    - name: Warn on cold Cargo cache
+      if: steps.cache.outputs.cache-hit != 'true'
+      shell: bash
+      run: |
+        echo "::warning::No exact Cargo cache match on ${RUNNER_OS} (manifest hash: ${MANIFEST_KEY}). If this repeats after main warms the cache, the cache may be evicted or stuck; see setup-test-build (CI_CACHE_EPOCH)."
+      env:
+        MANIFEST_KEY: ${{ steps.manifest.outputs.key }}
 
     # Compiles and links our crates about a fifth faster. Panics still name their file and line;
     # backtraces lose theirs. Set after rust-cache, which would key on it: the cached dependencies

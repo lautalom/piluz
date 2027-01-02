@@ -223,6 +223,8 @@ jobs:
           tool: mold
 
       - uses: ./.github/actions/setup-test-build
+        with:
+          cache-epoch: ${{ vars.CI_CACHE_EPOCH }}
 
       - name: Clippy
         run: cargo clippy --locked --workspace --all-targets -- -D warnings
@@ -232,8 +234,9 @@ jobs:
     runs-on: ${{ matrix.os == 'ubuntu-latest' && (vars.CI_LINUX_RUNNER || 'ubuntu-latest') || (matrix.os == 'macos-latest' && (vars.CI_MACOS_RUNNER || 'macos-latest') || (vars.CI_WINDOWS_RUNNER || 'windows-latest')) }}
     needs: [scope]
     if: needs.scope.outputs.rust == 'true'
-    # A Windows run with an empty cache takes about 25 minutes.
-    timeout-minutes: 35
+    # A cold Windows run takes about 25 minutes. A cold macOS run on main, with the clippy/zui
+    # warm-up, has taken over 35; cancelling it during the cache upload can leave the key unusable.
+    timeout-minutes: 60
     strategy:
       fail-fast: false
       matrix:
@@ -262,6 +265,7 @@ jobs:
         id: setup
         with:
           save-cache: ${{ github.ref == 'refs/heads/main' && matrix.shard == 'workspace-without-zui' && matrix.slice == 1 }}
+          cache-epoch: ${{ vars.CI_CACHE_EPOCH }}
 
       - name: Finish installing Linux libraries and mold
         if: runner.os == 'Linux'
@@ -309,8 +313,12 @@ jobs:
             head -c 8 "$out" | od -An -tx1 | tr -s '[:space:]' ' ' | grep -q '89 50 4e 47 0d 0a 1a 0a'
           done
 
+      # Bounded so a hung warm-up fails cleanly instead of cancelling the job mid-upload and
+      # poisoning the cache key. No continue-on-error: a partial warm-up must not be saved as an
+      # exact cache hit.
       - name: Add the dependencies of clippy and zui to a new cache
         if: github.ref == 'refs/heads/main' && matrix.shard == 'workspace-without-zui' && matrix.slice == 1 && steps.setup.outputs.cache-hit != 'true'
+        timeout-minutes: 30
         run: |
           cargo clippy --locked --workspace --all-targets
           cargo test --locked -p zui --no-run
@@ -399,6 +407,72 @@ jobs:
       - name: Release build
         if: steps.probe.outputs.cache-hit != 'true'
         run: cargo build --locked --release -p app
+
+  # Keeps superseded Rust caches from pushing active caches past GitHub's 10 GB limit.
+  # `ci-pass` does not wait for this job.
+  prune-caches:
+    name: prune caches
+    runs-on: ${{ vars.CI_LIGHT_RUNNER || 'ubuntu-latest' }}
+    needs: [test, release, release-cache]
+    if: "!cancelled() && github.ref == 'refs/heads/main'"
+    timeout-minutes: 5
+    concurrency:
+      group: prune-caches
+      cancel-in-progress: false
+    permissions:
+      actions: write
+      contents: read
+    steps:
+      - name: Delete superseded Rust caches and report total usage
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REPO: ${{ github.repository }}
+        run: |
+          set -euo pipefail
+          gh api --paginate "repos/${REPO}/actions/caches?per_page=100" --jq '.actions_caches[]' | jq -s '.' > caches.json
+          python3 - <<'EOF'
+          import json, os, re, subprocess
+
+          caches = json.load(open("caches.json"))
+          total = sum(c["size_in_bytes"] for c in caches)
+          print(f"Total caches before prune: {len(caches)} ({total / 1e9:.2f} GB)")
+
+          # Group main caches by (prefix, os, arch, env_hash) so lto=off, lto=thin, and clippy-and-test stay distinct.
+          pattern = re.compile(r"^(clippy-and-test|release)-.+-(Linux|Darwin|Windows_NT)-(x64|arm64)-([0-9a-f]{8})-[0-9a-f]{8}$")
+          groups = {}
+          for c in caches:
+              if c.get("ref") != "refs/heads/main":
+                  continue
+              m = pattern.match(c["key"])
+              if m:
+                  groups.setdefault(m.groups(), []).append(c)
+
+          repo = os.environ["REPO"]
+          deleted_bytes = 0
+          for key, items in sorted(groups.items()):
+              # Keep both the newest-created and most-recently-accessed entry so a PR on the old
+              # lockfile running between save and prune cannot cause deletion of the fresh main cache.
+              keep = {
+                  max(items, key=lambda c: c["created_at"])["id"],
+                  max(items, key=lambda c: (c.get("last_accessed_at") or "", c["created_at"]))["id"],
+              }
+              for stale in (c for c in items if c["id"] not in keep):
+                  print(f"Deleting superseded cache {stale['id']} ({stale['size_in_bytes'] / 1e6:.1f} MB): {stale['key']}")
+                  res = subprocess.run(
+                      ["gh", "api", "-X", "DELETE", f"repos/{repo}/actions/caches/{stale['id']}"],
+                      capture_output=True,
+                      text=True,
+                  )
+                  if res.returncode == 0:
+                      deleted_bytes += stale["size_in_bytes"]
+                  else:
+                      print(f"::warning::Could not delete cache {stale['id']}: {res.stderr.strip()}")
+
+          remaining = total - deleted_bytes
+          print(f"Total caches after prune: {remaining / 1e9:.2f} GB")
+          if remaining > 9_000_000_000:
+              print(f"::warning::GitHub Actions cache usage is {remaining / 1e9:.2f} GB (>9 GB of 10 GB cap); consider trimming active caches.")
+          EOF
 
   ci-pass:
     name: ci-pass
