@@ -1271,6 +1271,13 @@ pub struct AccountState {
     pub all_org_skipped: Vec<AccountId>,
     /// Waiting for the first page of the active feed view.
     pub feed_loading: bool,
+    /// Waiting for an older page of the Combined Feed.
+    pub feed_loading_older: bool,
+    /// Whether the oldest fetched page of the active feed reached the start of the feed.
+    pub feed_found_oldest: bool,
+    /// Smallest raw message ID fetched so far for the active feed, used as the next `before_id`
+    /// anchor even after duplicate older messages are pruned.
+    pub feed_oldest_id: Option<MessageId>,
     /// Counts feed fetches. A page answers the current one only if it carries this number.
     pub feed_generation: u64,
     /// Why the last fetch of the active feed view failed. The feed is fetched again on the
@@ -1448,6 +1455,9 @@ impl fmt::Debug for AccountState {
             all_org_found => "all_org_found": all_org_found.len(),
             all_org_skipped,
             feed_loading,
+            feed_loading_older,
+            feed_found_oldest,
+            feed_oldest_id,
             feed_generation,
             feed_error,
             topics_errors,
@@ -1537,6 +1547,9 @@ impl AccountState {
             all_org_found: BTreeSet::new(),
             all_org_skipped: Vec::new(),
             feed_loading: false,
+            feed_loading_older: false,
+            feed_found_oldest: false,
+            feed_oldest_id: None,
             feed_generation: 0,
             feed_error: None,
             topics_errors: BTreeMap::new(),
@@ -1621,6 +1634,9 @@ impl AccountState {
         self.all_org_skipped.clear();
         self.feed_dropped.clear();
         self.feed_loading = loading;
+        self.feed_loading_older = false;
+        self.feed_found_oldest = false;
+        self.feed_oldest_id = None;
         self.feed_error = None;
         self.search_is_local = false;
     }
@@ -1643,7 +1659,7 @@ impl AccountState {
     /// page.
     pub fn drop_from_feed(&mut self, id: MessageId) {
         self.feed_remove(id);
-        if self.feed_loading {
+        if self.feed_loading || self.feed_loading_older {
             self.feed_dropped.insert(id);
         }
     }
@@ -1660,23 +1676,61 @@ impl AccountState {
             views.append(&mut self.feed_messages);
         }
         self.set_feed(views);
+        self.feed_oldest_id = self.feed_messages.first().map(|m| m.id);
         self.feed_dropped.clear();
         self.feed_loading = false;
+        self.feed_loading_older = false;
         self.feed_error = None;
     }
 
-    /// Inserts or replaces a feed message, keeping ID order and dropping the oldest past
+    /// Merges an older Combined Feed page below the existing rows, keeping live copies when both
+    /// hold an ID and preserving at least the newest message of every Conversation (even past
+    /// [`MESSAGE_WINDOW_CAPACITY`], dropping redundant older duplicates first) plus any open edit.
+    pub fn apply_older_feed_page(&mut self, page: Vec<MessageView>, found_oldest: bool) {
+        let page_min = page.iter().map(|m| m.id).min();
+        self.feed_oldest_id = match (self.feed_oldest_id, page_min) {
+            (Some(a), Some(b)) => Some(a.min(b)),
+            (a, b) => a.or(b),
+        };
+        let mut merged: BTreeMap<MessageId, MessageView> = page
+            .into_iter()
+            .filter(|v| !self.feed_dropped.contains(&v.id))
+            .map(|v| (v.id, v))
+            .collect();
+        for v in self.feed_messages.drain(..) {
+            merged.insert(v.id, v);
+        }
+        let keep_id = self.editing.as_ref().map(|e| e.message_id);
+        self.feed_messages =
+            cap_feed_keeping_conversations(merged.into_values().collect(), keep_id);
+        self.feed_found_oldest = found_oldest;
+        self.feed_dropped.clear();
+        self.feed_loading_older = false;
+        self.feed_error = None;
+    }
+
+    /// Inserts or replaces a feed message, keeping ID order. In the Combined Feed, redundant older
+    /// posts are dropped before evicting the sole post of an older Conversation (or an open edit);
+    /// distinct Conversations loaded in the open Combined Feed can therefore exceed
     /// [`MESSAGE_WINDOW_CAPACITY`].
     pub fn feed_upsert(&mut self, view: MessageView) {
         match self.feed_messages.binary_search_by_key(&view.id, |m| m.id) {
             Ok(i) => self.feed_messages[i] = view,
             Err(i) => self.feed_messages.insert(i, view),
         }
-        let excess = self
-            .feed_messages
-            .len()
-            .saturating_sub(MESSAGE_WINDOW_CAPACITY);
-        self.feed_messages.drain(..excess);
+        if self.active_view == Some(ActiveView::CombinedFeed) {
+            if self.feed_messages.len() > MESSAGE_WINDOW_CAPACITY {
+                let keep_id = self.editing.as_ref().map(|e| e.message_id);
+                let messages = std::mem::take(&mut self.feed_messages);
+                self.feed_messages = cap_feed_keeping_conversations(messages, keep_id);
+            }
+        } else {
+            let excess = self
+                .feed_messages
+                .len()
+                .saturating_sub(MESSAGE_WINDOW_CAPACITY);
+            self.feed_messages.drain(..excess);
+        }
     }
 
     /// Replaces the feed with `views`, sorted, deduplicated, and capped.
@@ -1686,7 +1740,55 @@ impl AccountState {
         let skip = merged.len().saturating_sub(MESSAGE_WINDOW_CAPACITY);
         self.feed_messages = merged.into_values().skip(skip).collect();
     }
+}
 
+/// Normalizes a Topic name's case so messages in the same Channel Topic share one key.
+pub fn feed_conversation_key(key: &ConversationKey) -> ConversationKey {
+    match key {
+        ConversationKey::ChannelTopic { channel_id, topic } => ConversationKey::ChannelTopic {
+            channel_id: *channel_id,
+            topic: topic.to_lowercase(),
+        },
+        dm @ ConversationKey::DirectMessage(_) => dm.clone(),
+    }
+}
+
+/// Trims `messages` (sorted ascending by ID) to [`MESSAGE_WINDOW_CAPACITY`] when possible by
+/// dropping redundant older posts from Conversations that already have a newer post, never
+/// evicting the sole remaining post of a Conversation or `keep_id` (an open inline edit).
+fn cap_feed_keeping_conversations(
+    messages: Vec<MessageView>,
+    keep_id: Option<MessageId>,
+) -> Vec<MessageView> {
+    if messages.len() <= MESSAGE_WINDOW_CAPACITY {
+        return messages;
+    }
+    let mut seen = BTreeSet::new();
+    let mut keep = vec![false; messages.len()];
+    let mut kept = 0usize;
+    for (i, m) in messages.iter().enumerate().rev() {
+        if seen.insert(feed_conversation_key(&m.conversation)) || Some(m.id) == keep_id {
+            keep[i] = true;
+            kept += 1;
+        }
+    }
+    for kept_flag in keep.iter_mut().rev() {
+        if kept >= MESSAGE_WINDOW_CAPACITY {
+            break;
+        }
+        if !*kept_flag {
+            *kept_flag = true;
+            kept += 1;
+        }
+    }
+    messages
+        .into_iter()
+        .enumerate()
+        .filter_map(|(i, m)| keep[i].then_some(m))
+        .collect()
+}
+
+impl AccountState {
     pub fn feed_get(&self, id: MessageId) -> Option<&MessageView> {
         let i = self
             .feed_messages

@@ -1345,7 +1345,14 @@ fn reaction_pill<S: HasViewState>(
         )
 }
 
-fn load_older_row<S: HasViewState>(p: &Palette, tr: Tr) -> El {
+fn load_older_row<S: HasViewState>(p: &Palette, v: &PiluzViewState) -> El {
+    let tr = v.tr();
+    let loading = v.active_view == Some(ActiveView::CombinedFeed) && v.feed_loading_older;
+    let label = if loading {
+        t!(tr, "feed.loading")
+    } else {
+        t!(tr, "message.load_older")
+    };
     row()
         .key("load-older")
         .w_full()
@@ -1354,7 +1361,7 @@ fn load_older_row<S: HasViewState>(p: &Palette, tr: Tr) -> El {
         .child(
             el().key("button")
                 .role("button")
-                .label(t!(tr, "message.load_older"))
+                .label(label)
                 .h(28.0)
                 .px(12.0)
                 .radius(14.0)
@@ -1363,6 +1370,12 @@ fn load_older_row<S: HasViewState>(p: &Palette, tr: Tr) -> El {
                 .hover(p.hairline)
                 .on_press(|s: &mut S| {
                     let v = s.view_state_mut();
+                    if v.active_view == Some(ActiveView::CombinedFeed) {
+                        if !v.feed_loading_older {
+                            v.push_action(UiAction::LoadOlderFeed);
+                        }
+                        return;
+                    }
                     let (Some(conversation), Some(first)) =
                         (v.conversation.key.clone(), v.conversation.messages.first())
                     else {
@@ -1375,7 +1388,7 @@ fn load_older_row<S: HasViewState>(p: &Palette, tr: Tr) -> El {
                     });
                 })
                 .child(
-                    text(t!(tr, "message.load_older"))
+                    text(label)
                         .key("text")
                         .font(SMALL)
                         .color(p.text_muted)
@@ -1528,10 +1541,12 @@ fn message_list_row<S: HasViewState>(
     if i == 0 {
         // The list holds on to the first row in view when others are put above it. That must be a
         // message: held on to, this row would leave the reader at the oldest one just loaded.
-        return if v.conversation.key.is_none() || !v.conversation.has_older {
+        let show_older = v.conversation.has_older
+            && (v.conversation.key.is_some() || v.active_view == Some(ActiveView::CombinedFeed));
+        return if !show_older {
             el().key("older").h(0.0).no_scroll_anchor()
         } else {
-            load_older_row::<S>(&p, v.tr()).no_scroll_anchor()
+            load_older_row::<S>(&p, v).no_scroll_anchor()
         };
     }
     match v.conversation.messages.get(i - 1) {

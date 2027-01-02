@@ -757,7 +757,18 @@ fn the_selection_in_other_views_follows_its_message_and_stays_near_a_removed_one
     let mut app = demo_daily_driver_app_state();
     let acct = &mut app.accounts[0];
     acct.set_active_view(Some(ActiveView::CombinedFeed));
-    acct.feed_messages = acct.messages.iter().cloned().collect();
+    acct.feed_messages = acct
+        .messages
+        .iter()
+        .cloned()
+        .map(|mut m| {
+            if let ConversationKey::ChannelTopic { channel_id, .. } = &m.conversation {
+                m.conversation =
+                    ConversationKey::channel_topic(*channel_id, format!("topic {}", m.id.0));
+            }
+            m
+        })
+        .collect();
     let len = acct.feed_messages.len();
     let mut live = Live::new(app);
     press(&mut live, Key::Text("k".to_owned()));

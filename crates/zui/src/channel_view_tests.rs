@@ -722,7 +722,13 @@ fn the_combined_feed_shows_compact_rows_and_opens_their_conversation() {
 #[test]
 fn compact_combined_feed_does_not_mark_unread_messages_read() {
     let mut app = demo_channel_view_app_state();
-    let feed: Vec<_> = app.accounts[0].messages.iter().cloned().collect();
+    let mut feed: Vec<_> = app.accounts[0].messages.iter().cloned().collect();
+    for m in &mut feed {
+        if let ConversationKey::ChannelTopic { channel_id, .. } = &m.conversation {
+            m.conversation =
+                ConversationKey::channel_topic(*channel_id, format!("topic {}", m.id.0));
+        }
+    }
     let Some(last) = feed.last().cloned() else {
         panic!("the demo has messages");
     };
@@ -751,12 +757,232 @@ fn compact_combined_feed_does_not_mark_unread_messages_read() {
     assert!(!noted.seen_queued);
     assert!(rt.state.drain_seen_messages().is_empty());
 
-    // Switching back to classic allows visible unread rows to be queued.
+    // Combined Feed never marks unread messages read in classic mode either — even on toggle,
+    // direct visible-row reporting, or recheck.
     click(&mut rt, "compact-topics");
     assert!(!rt.state.lists_compactly());
-    let seen = rt.state.drain_seen_messages();
+    assert!(
+        rt.state.drain_seen_messages().is_empty(),
+        "classic Combined Feed must not mark messages read"
+    );
+    let noted = rt.state.record_visible_rows(rune::VisibleRows {
+        fully_visible: 0..20,
+        overlapping: 0..20,
+    });
+    assert!(!noted.seen_queued);
+    rt.state.recheck_visible_rows();
+    assert!(rt.state.drain_seen_messages().is_empty());
+
+    // Opening the Conversation itself allows visible unread rows to be marked read.
+    let conv = last.conversation.clone();
+    open(&mut app, ActiveView::for_conversation(conv.clone()));
+    app.accounts[0].messages.reset(Some(conv));
+    app.accounts[0]
+        .messages
+        .finish_resync(vec![last.clone()], true);
+    let mut conv_rt = sized(view_of(&app), TALL);
+    let _ = conv_rt.state.record_visible_rows(rune::VisibleRows {
+        fully_visible: 0..5,
+        overlapping: 0..5,
+    });
+    let seen = conv_rt.state.drain_seen_messages();
     assert!(
         seen.contains(&last.id),
-        "classic view queues visible unread rows: {seen:?}"
+        "opening the Conversation allows marking unread rows read: {seen:?}"
     );
+}
+
+#[test]
+fn combined_feed_load_older_button_dispatches_load_older_feed() {
+    let mut app = demo_channel_view_app_state();
+    let feed: Vec<_> = app.accounts[0].messages.iter().cloned().collect();
+    app.accounts[0].set_feed(feed);
+    app.accounts[0].feed_found_oldest = false;
+    open(&mut app, ActiveView::CombinedFeed);
+
+    let mut rt = sized(view_of(&app), TALL);
+    assert!(rt.state.conversation.has_older);
+    assert_eq!(text_of(&rt, "older/button/text"), "Load older messages");
+    click(&mut rt, "older/button");
+    assert_eq!(drain_ui_actions(&mut rt.state), [UiAction::LoadOlderFeed]);
+
+    // While loading older, the button shows loading text and ignores repeated presses.
+    app.accounts[0].feed_loading_older = true;
+    sync(&mut rt, &app);
+    assert_eq!(text_of(&rt, "older/button/text"), "Loading...");
+    click(&mut rt, "older/button");
+    assert!(drain_ui_actions(&mut rt.state).is_empty());
+
+    // Once the oldest page has been reached, the button disappears.
+    app.accounts[0].feed_loading_older = false;
+    app.accounts[0].feed_found_oldest = true;
+    sync(&mut rt, &app);
+    assert!(!rt.state.conversation.has_older);
+    assert!(!has(&rt, "older/button"));
+}
+
+#[test]
+fn combined_feed_shows_only_the_last_post_per_conversation() {
+    let mut app = demo_channel_view_app_state();
+    let Some(template) = app.accounts[0].messages.iter().next().cloned() else {
+        panic!("the demo has messages");
+    };
+    let make = |id: u64, conversation: ConversationKey, body: &str| zmodel::MessageView {
+        id: zmodel::MessageId(id),
+        conversation,
+        body: std::sync::Arc::new(zrender::parse_zulip_html(body, crate::DEMO_REALM)),
+        ..template.clone()
+    };
+    let Some(me) = app.accounts[0].user_id else {
+        panic!("the demo has a user");
+    };
+    let friend = zmodel::UserId(99);
+    let dm = ConversationKey::direct_message([me, friend]);
+    let feed = vec![
+        make(1, topic(GENERAL, "Release"), "<p>alpha 1</p>"),
+        make(2, topic(DESIGN, "Release"), "<p>design 1</p>"),
+        make(3, dm.clone(), "<p>dm 1</p>"),
+        make(4, topic(GENERAL, "release"), "<p>alpha 2</p>"),
+        make(5, topic(GENERAL, "Standup"), "<p>standup 1</p>"),
+        make(6, dm, "<p>dm 2</p>"),
+    ];
+    app.accounts[0].set_feed(feed);
+    open(&mut app, ActiveView::CombinedFeed);
+
+    // Classic Combined Feed keeps one row per Conversation (case-insensitive Topic matching),
+    // showing the last post in ascending ID order.
+    let mut rt = sized(view_of(&app), TALL);
+    let ids = |rt: &Runtime<PiluzViewState>| -> Vec<u64> {
+        rt.state
+            .conversation
+            .messages
+            .iter()
+            .map(|m| m.id.0)
+            .collect()
+    };
+    assert_eq!(ids(&rt), [2, 4, 5, 6]);
+    assert!(rt.find("message-rows/m1").is_none());
+    assert!(rt.find("message-rows/m3").is_none());
+    for id in [2, 4, 5, 6] {
+        assert!(rt.find(&format!("message-rows/m{id}")).is_some(), "m{id}");
+    }
+
+    // Compact Combined Feed shows the exact same one-row-per-Conversation list.
+    click(&mut rt, "compact-topics");
+    assert!(rt.state.lists_compactly());
+    assert_eq!(ids(&rt), [2, 4, 5, 6]);
+    for id in [2, 4, 5, 6] {
+        assert_eq!(element(&rt, &format!("message-rows/m{id}")).rect[3], 36.0);
+    }
+
+    // Deleting the latest post falls back to the earlier post in that Topic.
+    app.accounts[0].feed_remove(zmodel::MessageId(4));
+    let synced = app.clone();
+    rt.update(move |v, _| v.sync_from_app_state(&synced));
+    assert_eq!(ids(&rt), [1, 2, 5, 6]);
+
+    // Other feed views keep every matching post.
+    for view in [
+        ActiveView::Starred,
+        ActiveView::Mentions,
+        ActiveView::Search {
+            query: "alpha".to_owned(),
+        },
+    ] {
+        open(&mut app, view.clone());
+        let v = view_of(&app);
+        let feed_ids: Vec<u64> = v.conversation.messages.iter().map(|m| m.id.0).collect();
+        assert_eq!(feed_ids, [1, 2, 3, 5, 6], "{view:?}");
+    }
+}
+
+#[test]
+fn combined_feed_selection_and_open_edit_survive_a_newer_post() {
+    let mut app = demo_channel_view_app_state();
+    let Some(me) = app.accounts[0].user_id else {
+        panic!("the demo has a user");
+    };
+    let Some(template) = app.accounts[0].messages.iter().next().cloned() else {
+        panic!("the demo has messages");
+    };
+    let make = |id: u64, sender_id: zmodel::UserId, conv: ConversationKey, body: &str| {
+        zmodel::MessageView {
+            id: zmodel::MessageId(id),
+            sender_id,
+            conversation: conv,
+            body: std::sync::Arc::new(zrender::parse_zulip_html(body, crate::DEMO_REALM)),
+            ..template.clone()
+        }
+    };
+    let friend = zmodel::UserId(99);
+    app.accounts[0].set_feed(vec![
+        make(1, me, topic(GENERAL, "Alpha"), "<p>alpha 1</p>"),
+        make(2, friend, topic(GENERAL, "Beta"), "<p>beta 1</p>"),
+        make(3, friend, topic(GENERAL, "Gamma"), "<p>gamma 1</p>"),
+    ]);
+    open(&mut app, ActiveView::CombinedFeed);
+
+    // Select Alpha (index 0). When a newer post arrives in Alpha (with different case),
+    // selection follows Alpha's new post instead of jumping to Beta.
+    let mut rt = sized(view_of(&app), TALL);
+    rt.update(|v, _| v.selected_message_index = Some(0));
+    app.accounts[0].feed_upsert(make(4, friend, topic(GENERAL, "alpha"), "<p>alpha 2</p>"));
+    let synced = app.clone();
+    rt.update(move |v, _| v.sync_from_app_state(&synced));
+    let selected = rt
+        .state
+        .selected_message_index
+        .and_then(|i| rt.state.conversation.messages.get(i))
+        .map(|m| m.id.0);
+    assert_eq!(selected, Some(4));
+
+    // When an inline edit is open on message 1, a newer post in Alpha keeps message 1 visible
+    // so the edit box stays open until the edit ends.
+    app.accounts[0].editing = Some(zmodel::EditMessageState {
+        message_id: zmodel::MessageId(1),
+        loading: false,
+        loaded: true,
+        saving: false,
+        content: zmodel::DraftText("alpha 1 edited".to_owned()),
+        error: None,
+    });
+    let synced = app.clone();
+    rt.update(move |v, _| v.sync_from_app_state(&synced));
+    let ids: Vec<u64> = rt
+        .state
+        .conversation
+        .messages
+        .iter()
+        .map(|m| m.id.0)
+        .collect();
+    assert_eq!(ids, [1, 2, 3, 4]);
+    assert!(rt.state.edit_box_shown());
+
+    // While message 1 is pinned for editing, selecting the latest Alpha row (4) and receiving
+    // an even newer Alpha post (5) moves selection to 5, not the pinned edit row (1).
+    let latest_idx = ids.iter().position(|id| *id == 4);
+    rt.update(move |v, _| v.selected_message_index = latest_idx);
+    app.accounts[0].feed_upsert(make(5, friend, topic(GENERAL, "alpha"), "<p>alpha 3</p>"));
+    let synced = app.clone();
+    rt.update(move |v, _| v.sync_from_app_state(&synced));
+    let selected = rt
+        .state
+        .selected_message_index
+        .and_then(|i| rt.state.conversation.messages.get(i))
+        .map(|m| m.id.0);
+    assert_eq!(selected, Some(5));
+
+    // Once the edit closes, message 1 collapses away again.
+    app.accounts[0].editing = None;
+    let synced = app.clone();
+    rt.update(move |v, _| v.sync_from_app_state(&synced));
+    let ids: Vec<u64> = rt
+        .state
+        .conversation
+        .messages
+        .iter()
+        .map(|m| m.id.0)
+        .collect();
+    assert_eq!(ids, [2, 3, 5]);
+    assert!(!rt.state.edit_box_shown());
 }

@@ -10,7 +10,7 @@ use zmodel::{
     AccountId, AccountState, ActiveView, AppState, ChannelId, ConnectionState, ConversationKey,
     DmPreview, DraftKey, MessageId, MessageView, OutboxError, OutboxState, PresenceStatus,
     RedactedDraftKey, TopicStart, UiAction, UserId, VisibilityPolicy, WidgetView,
-    dm_preview_snippet, parse_search_query,
+    dm_preview_snippet, feed_conversation_key, parse_search_query,
 };
 use zrender::{Block, Inline, RenderDoc};
 
@@ -1324,6 +1324,8 @@ pub struct PiluzViewState {
     pub(crate) avatar_realm: String,
     /// The active feed view waits for its first page.
     pub feed_loading: bool,
+    /// The Combined Feed waits for an older page.
+    pub feed_loading_older: bool,
     /// The feed holds offline search results from the local cache.
     pub search_is_local: bool,
     /// The search on screen shows cached messages, and the cache could not apply one of its
@@ -1439,6 +1441,7 @@ impl Default for PiluzViewState {
             avatar_urls: HashMap::new(),
             avatar_realm: String::new(),
             feed_loading: false,
+            feed_loading_older: false,
             search_is_local: false,
             search_ignored_operators: false,
             search_needs_server: false,
@@ -1568,6 +1571,7 @@ impl fmt::Debug for PiluzViewState {
             .field("status_editor", &self.status_editor)
             .field("picture_picker_failed", &self.picture_picker_failed)
             .field("feed_loading", &self.feed_loading)
+            .field("feed_loading_older", &self.feed_loading_older)
             .field("search_is_local", &self.search_is_local)
             .field("search_ignored_operators", &self.search_ignored_operators)
             .field("search_needs_server", &self.search_needs_server)
@@ -2038,6 +2042,9 @@ impl PiluzViewState {
             .map(|a| project_unread(a, self.tr()))
             .unwrap_or_default();
         self.feed_loading = acct.is_some_and(|a| a.feed_loading);
+        let feed_loading_older = acct.is_some_and(|a| a.feed_loading_older);
+        let feed_loading_older_changed = self.feed_loading_older != feed_loading_older;
+        self.feed_loading_older = feed_loading_older;
         self.search_is_local = acct.is_some_and(|a| a.search_is_local);
         let sources = acct.map(|a| SearchSources::of(app, a)).unwrap_or_default();
         self.search_ignored_operators = sources.ignored_operators;
@@ -2069,6 +2076,7 @@ impl PiluzViewState {
         let view_changed =
             conversation.key != self.conversation.key || active_view != self.active_view;
         if view_changed
+            || feed_loading_older_changed
             || conversation.has_older != self.conversation.has_older
             || conversation.messages != self.conversation.messages
             || conversation.topics != self.conversation.topics
@@ -2105,12 +2113,26 @@ impl PiluzViewState {
                 }
             }
         } else if let Some(i) = self.selected_message_index {
-            // The selection follows its message.
-            let selected = self.conversation.messages.get(i).map(MessageRow::identity);
+            // The selection follows its message, or in the Combined Feed the newer post that
+            // replaced it in the same Conversation.
+            let old = self.conversation.messages.get(i);
+            let selected = old.map(MessageRow::identity);
             let moved_to = conversation
                 .messages
                 .iter()
-                .position(|m| Some(m.identity()) == selected);
+                .position(|m| Some(m.identity()) == selected)
+                .or_else(|| {
+                    (active_view == Some(ActiveView::CombinedFeed))
+                        .then_some(old)
+                        .flatten()
+                        .and_then(|old| {
+                            let key = feed_conversation_key(&old.conversation);
+                            conversation
+                                .messages
+                                .iter()
+                                .rposition(|m| feed_conversation_key(&m.conversation) == key)
+                        })
+                });
             let last = conversation.messages.len().checked_sub(1);
             self.selected_message_index = match moved_to {
                 Some(at) => Some(at),
@@ -2528,7 +2550,10 @@ impl PiluzViewState {
     /// 0 is the "Load older" row, so it never counts. Neither do other Accounts' messages, whose
     /// IDs would be taken for the active Account's.
     fn queue_visible_rows(&mut self, rows: &VisibleRows) -> bool {
-        if !self.auto_mark_read || self.lists_compactly() {
+        if !self.auto_mark_read
+            || self.lists_compactly()
+            || self.active_view == Some(ActiveView::CombinedFeed)
+        {
             return false;
         }
         let full = rows.fully_visible.start.max(1)..rows.fully_visible.end.max(1);
@@ -3428,6 +3453,19 @@ fn project_channel(acct: &AccountState, tr: Tr, channel: ChannelId) -> Conversat
     view
 }
 
+/// Keeps only the last message of each Conversation in `messages`, plus `keep` (for an open edit
+/// box), preserving order.
+fn latest_per_conversation(messages: &[MessageView], keep: Option<MessageId>) -> Vec<&MessageView> {
+    let mut seen = HashSet::new();
+    let mut latest: Vec<&MessageView> = messages
+        .iter()
+        .rev()
+        .filter(|m| seen.insert(feed_conversation_key(&m.conversation)) || Some(m.id) == keep)
+        .collect();
+    latest.reverse();
+    latest
+}
+
 fn project_conversation(app: &AppState, acct: &AccountState, tr: Tr) -> ConversationView {
     match &acct.active_view {
         Some(ActiveView::Channel(channel)) => return project_channel(acct, tr, *channel),
@@ -3439,12 +3477,23 @@ fn project_conversation(app: &AppState, acct: &AccountState, tr: Tr) -> Conversa
                 ..ConversationView::default()
             };
         }
-        Some(
-            view @ (ActiveView::CombinedFeed
-            | ActiveView::Starred
-            | ActiveView::Mentions
-            | ActiveView::Search { .. }),
-        ) => {
+        Some(view @ ActiveView::CombinedFeed) => {
+            let keep = acct.editing.as_ref().map(|e| e.message_id);
+            let messages: Vec<MessageRow> = latest_per_conversation(&acct.feed_messages, keep)
+                .into_iter()
+                .map(|m| project_message(acct, tr, m))
+                .collect();
+            let has_older = !acct.feed_found_oldest && !acct.feed_messages.is_empty();
+            return ConversationView {
+                title: view_title(tr, view).to_owned(),
+                messages,
+                has_older,
+                found_oldest: acct.feed_found_oldest,
+                load_failed: acct.feed_error.is_some(),
+                ..ConversationView::default()
+            };
+        }
+        Some(view @ (ActiveView::Starred | ActiveView::Mentions | ActiveView::Search { .. })) => {
             return ConversationView {
                 title: view_title(tr, view).to_owned(),
                 messages: acct

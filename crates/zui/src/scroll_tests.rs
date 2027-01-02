@@ -151,7 +151,13 @@ fn load_older_goes_away_at_the_first_message() {
 fn tall_feed() -> (AppState, ConversationKey, Runtime<PiluzViewState>) {
     let mut app = demo_app_state();
     let conv = open_conversation(&app);
-    let feed = messages(&conv, 1..=40);
+    let mut feed = messages(&conv, 1..=40);
+    if let ConversationKey::ChannelTopic { channel_id, .. } = &conv {
+        for m in &mut feed {
+            m.conversation =
+                ConversationKey::channel_topic(*channel_id, format!("topic {}", m.id.0));
+        }
+    }
     let acct = &mut app.accounts[0];
     acct.messages.reset(None);
     acct.set_active_view(Some(ActiveView::CombinedFeed));
